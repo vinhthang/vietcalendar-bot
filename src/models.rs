@@ -11,6 +11,8 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::error::AppError;
 
+const MAX_KEY_CHARS: usize = 200;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -214,6 +216,18 @@ pub struct InboxResponse {
 pub struct AckResponse {
     pub update_id: i64,
     pub acknowledged: bool,
+}
+
+pub fn check_key(key: &str) -> Result<(), AppError> {
+    let length = key.chars().count();
+    let addressable = !matches!(key, "." | "..") && !key.chars().any(char::is_control);
+    if (1..=MAX_KEY_CHARS).contains(&length) && addressable {
+        return Ok(());
+    }
+    Err(AppError::InvalidRequest(format!(
+        "idempotency_key must have 1 to {MAX_KEY_CHARS} characters, without control characters, \
+         and must not be . or .."
+    )))
 }
 
 /// One of the five operations with its decoded arguments.

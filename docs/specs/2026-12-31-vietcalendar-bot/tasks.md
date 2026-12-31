@@ -74,14 +74,34 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 - Work: Build the image for `linux/arm64` and run it against a disposable PostgreSQL, replacing the container between calls (`INV-5`); a failing test first does not apply to an image build. Write the deployment guide (database and role, Secret keys, environment, `Host` configuration, `arm64` node selector, probes, and webhook activation) and update the README example.
 - Completion evidence: A failing test first does not apply to an image build. GREEN: [Run 2](./verification.md#run-2--2026-12-31).
 
+## Task 8: Code review fixes
+
+- [x] Complete the work and its applicable checks.
+- Covers: REQ-001 / AC-001-1, AC-001-4, REQ-003 / AC-003-4, REQ-004 / AC-004-1, AC-004-3, REQ-006 / AC-006-2, AC-006-3
+- Files: `Cargo.toml`, `Cargo.lock`, `Dockerfile`, `src/main.rs`, `src/models.rs`, `src/remote.rs`, `src/service.rs`, `src/store.rs`, `src/telegram.rs`, `tests/common/mod.rs`, `tests/integration_test.rs`, `tests/cli_test.rs`, `docs/code-review.md`
+- Dependencies: Task 7
+- Blocked by: None
+- Work: Fix every finding in [the review](../../code-review.md), with a failing test first for each change in behavior (`INV-1`, `INV-2`). The dependency upgrade and the pinned base images change no behavior, so `cargo audit` and the image build check them instead.
+- Completion evidence: RED: 7 tests failed, each on the reported behavior. GREEN: [Run 3](./verification.md#run-3--2026-12-31).
+
+## Task 9: GitHub Actions
+
+- [ ] Complete the work and its applicable checks.
+- Covers: REQ-006 / AC-006-1
+- Files: `.github/workflows/ci.yml`, `docs/deployment.md`, `README.md`
+- Dependencies: Task 8
+- Blocked by: None
+- Work: Test on an `arm64` runner with a PostgreSQL 18 service, then publish the image to `ghcr.io` from `main` and version tags. A failing test first does not apply to a workflow; its first run on GitHub is the check.
+- Completion evidence: Not executed.
+
 ## Gate 2: traceability and readiness
 
 | Requirement | AC | ADR or rationale | Design | Task | Planned verification | Status / reason |
 | --- | --- | --- | --- | --- | --- | --- |
-| REQ-001 | AC-001-1 | [ADR-001](./decisions.md#adr-001-official-mcp-sdk-instead-of-hand-written-json-rpc) | [Interfaces](./design.md#interfaces-and-flow) | [Task 4](#task-4-server-routes), [Task 6](#task-6-command-line-and-stdio) | [AC-001-1](./verification.md#ac-001-1-req-001) | PASS — both transports and both protocol eras mapped |
+| REQ-001 | AC-001-1 | [ADR-001](./decisions.md#adr-001-official-mcp-sdk-instead-of-hand-written-json-rpc) | [Interfaces](./design.md#interfaces-and-flow) | [Task 4](#task-4-server-routes), [Task 6](#task-6-command-line-and-stdio), [Task 8](#task-8-code-review-fixes) | [AC-001-1](./verification.md#ac-001-1-req-001) | PASS — both transports and both protocol eras mapped |
 | REQ-001 | AC-001-2 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 1](#task-1-core-models), [Task 4](#task-4-server-routes), [Task 6](#task-6-command-line-and-stdio) | [AC-001-2](./verification.md#ac-001-2-req-001) | PASS — request and startup checks mapped |
 | REQ-001 | AC-001-3 | [ADR-001](./decisions.md#adr-001-official-mcp-sdk-instead-of-hand-written-json-rpc) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 4](#task-4-server-routes) | [AC-001-3](./verification.md#ac-001-3-req-001) | PASS — `Host`, `Origin`, and version checks mapped |
-| REQ-001 | AC-001-4 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 6](#task-6-command-line-and-stdio) | [AC-001-4](./verification.md#ac-001-4-req-001) | PASS — stdio forwarding failures mapped |
+| REQ-001 | AC-001-4 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 6](#task-6-command-line-and-stdio), [Task 8](#task-8-code-review-fixes) | [AC-001-4](./verification.md#ac-001-4-req-001) | PASS — stdio forwarding failures mapped |
 | REQ-002 | AC-002-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 1](#task-1-core-models), [Task 4](#task-4-server-routes) | [AC-002-1](./verification.md#ac-002-1-req-002) | PASS — mode resolution and preview mapped |
 | REQ-002 | AC-002-2 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 1](#task-1-core-models), [Task 6](#task-6-command-line-and-stdio) | [AC-002-2](./verification.md#ac-002-2-req-002) | PASS — missing-token exits mapped |
 | REQ-002 | AC-002-3 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 3](#task-3-http-clients), [Task 6](#task-6-command-line-and-stdio) | [AC-002-3](./verification.md#ac-002-3-req-002) | PASS — exact Telegram calls mapped |
@@ -89,17 +109,17 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 | REQ-003 | AC-003-1 | [ADR-003](./decisions.md#adr-003-unconfirmed-sends-become-unknown-instead-of-retryable) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 4](#task-4-server-routes) | [AC-003-1](./verification.md#ac-003-1-req-003) | PASS — send, repeat, force, and both formats mapped |
 | REQ-003 | AC-003-2 | [ADR-003](./decisions.md#adr-003-unconfirmed-sends-become-unknown-instead-of-retryable) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 4](#task-4-server-routes) | [AC-003-2](./verification.md#ac-003-2-req-003) | PASS — validation and in-progress conflict mapped |
 | REQ-003 | AC-003-3 | [ADR-003](./decisions.md#adr-003-unconfirmed-sends-become-unknown-instead-of-retryable) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes) | [AC-003-3](./verification.md#ac-003-3-req-003) | PASS — certain rejection and restore mapped |
-| REQ-003 | AC-003-4 | [ADR-003](./decisions.md#adr-003-unconfirmed-sends-become-unknown-instead-of-retryable) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes) | [AC-003-4](./verification.md#ac-003-4-req-003) | PASS — unconfirmed outcomes and crash mapped |
+| REQ-003 | AC-003-4 | [ADR-003](./decisions.md#adr-003-unconfirmed-sends-become-unknown-instead-of-retryable) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-003-4](./verification.md#ac-003-4-req-003) | PASS — unconfirmed outcomes and crash mapped |
 | REQ-003 | AC-003-5 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 4](#task-4-server-routes) | [AC-003-5](./verification.md#ac-003-5-req-003) | PASS — dry-run and live separation mapped |
-| REQ-004 | AC-004-1 | [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) | [Interfaces](./design.md#interfaces-and-flow) | [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes) | [AC-004-1](./verification.md#ac-004-1-req-004) | PASS — commands and lunar decoding mapped |
+| REQ-004 | AC-004-1 | [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) | [Interfaces](./design.md#interfaces-and-flow) | [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-004-1](./verification.md#ac-004-1-req-004) | PASS — commands and lunar decoding mapped |
 | REQ-004 | AC-004-2 | [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 4](#task-4-server-routes) | [AC-004-2](./verification.md#ac-004-2-req-004) | PASS — secret, duplicate, and ignored updates mapped |
-| REQ-004 | AC-004-3 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 4](#task-4-server-routes) | [AC-004-3](./verification.md#ac-004-3-req-004) | PASS — inbox order, limit, and eviction mapped |
+| REQ-004 | AC-004-3 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-004-3](./verification.md#ac-004-3-req-004) | PASS — inbox order, limit, and eviction mapped |
 | REQ-004 | AC-004-4 | [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes) | [AC-004-4](./verification.md#ac-004-4-req-004) | PASS — lookup and reply failures mapped |
 | REQ-005 | AC-005-1 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 1](#task-1-core-models), [Task 7](#task-7-container-and-deployment-guide) | [AC-005-1](./verification.md#ac-005-1-req-005) | PASS — dependency allowlist and README example mapped |
 | REQ-005 | AC-005-2 | [Rationale](./decisions.md#architectural-rationale) | [Unresolved](./design.md#dependencies-and-unresolved-design-work) | [Task 5](#task-5-agent-hook) | [AC-005-2](./verification.md#ac-005-2-req-005) | BLOCKED — pending owner selection among Muse AI, Claude Duet, and Gemini Agent |
-| REQ-006 | AC-006-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 7](#task-7-container-and-deployment-guide) | [AC-006-1](./verification.md#ac-006-1-req-006) | PASS — image, migrations, and persistence mapped |
-| REQ-006 | AC-006-2 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 1](#task-1-core-models), [Task 6](#task-6-command-line-and-stdio) | [AC-006-2](./verification.md#ac-006-2-req-006) | PASS — startup failure without leaking the URL mapped |
-| REQ-006 | AC-006-3 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 4](#task-4-server-routes) | [AC-006-3](./verification.md#ac-006-3-req-006) | PASS — database loss and recovery mapped |
+| REQ-006 | AC-006-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 7](#task-7-container-and-deployment-guide), [Task 9](#task-9-github-actions) | [AC-006-1](./verification.md#ac-006-1-req-006) | PASS — image, migrations, and persistence mapped |
+| REQ-006 | AC-006-2 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 1](#task-1-core-models), [Task 6](#task-6-command-line-and-stdio), [Task 8](#task-8-code-review-fixes) | [AC-006-2](./verification.md#ac-006-2-req-006) | PASS — startup failure without leaking the URL mapped |
+| REQ-006 | AC-006-3 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-006-3](./verification.md#ac-006-3-req-006) | PASS — database loss and recovery mapped |
 
 - Backward scope check: PASS — every component and task serves a listed requirement. `reply_to_message_id` and `message_thread_id` exist so an agent can answer an inbox message where it was written.
 - Reference and catalog consistency: PASS — `REQ-001..REQ-006`, `ADR-001..ADR-003`, all 22 criteria, and `INV-1..INV-5` agree across `INDEX.md` and the five documents.

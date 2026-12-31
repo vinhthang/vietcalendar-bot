@@ -16,7 +16,11 @@ use crate::models::{DeliveryState, DeliveryStatusResponse, InboxItem, InboxRespo
 pub const INBOX_CAPACITY: i64 = 100;
 /// Covers the pool's 3-second wait for a connection plus the statements.
 const OPERATION_LIMIT: Duration = Duration::from_secs(5);
+/// Added to the above when a claim fails, so it is kept short.
+const UNDO_LIMIT: Duration = Duration::from_secs(2);
 const STARTUP_LIMIT: Duration = Duration::from_secs(10);
+/// Another session can hold a lock that the migrations need.
+const MIGRATION_LIMIT: Duration = Duration::from_secs(30);
 const STARTUP_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,11 +88,19 @@ impl Store {
             ));
         }
         let store = Self::new(Self::pool_options().connect_lazy_with(options));
-        store
-            .migrate()
-            .await
-            .map_err(|error| format!("cannot prepare the database in DATABASE_URL: {error}"))?;
+        store.prepare(MIGRATION_LIMIT).await?;
         Ok(store)
+    }
+
+    async fn prepare(&self, limit: Duration) -> Result<(), String> {
+        let reason = match tokio::time::timeout(limit, self.migrate()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "the migrations did not finish in time".to_owned(),
+        };
+        Err(format!(
+            "cannot prepare the database in DATABASE_URL: {reason}"
+        ))
     }
 
     /// The pool settings `serve` uses. Broken connections are replaced on demand.
@@ -107,28 +119,43 @@ impl Store {
         delivery: DeliveryKey,
         force: bool,
     ) -> Result<ClaimOutcome, AppError> {
-        bounded("claim delivery", self.try_claim(delivery, force)).await
+        let id = Uuid::new_v4();
+        let claiming = self.try_claim(delivery.clone(), id, force);
+        let outcome = bounded("claim delivery", claiming).await;
+        if outcome.is_err() {
+            // The claim may be committed with only the answer lost. Nobody will
+            // use it, and it would block the key. If this fails too, the key
+            // reads as `unknown` after 60 seconds.
+            let unused = Claim { delivery, id };
+            let undone = tokio::time::timeout(UNDO_LIMIT, self.release(&unused)).await;
+            if !matches!(undone, Ok(Ok(_))) {
+                tracing::warn!("could not check for an unused claim");
+            }
+        }
+        outcome
     }
 
     async fn try_claim(
         &self,
         delivery: DeliveryKey,
+        id: Uuid,
         force: bool,
     ) -> Result<ClaimOutcome, sqlx::Error> {
         loop {
             let mut tx = self.pool.begin().await?;
-            let inserted: Option<Uuid> = sqlx::query_scalar(
+            let inserted = sqlx::query(
                 "INSERT INTO deliveries \
                    (mode, chat_id, idempotency_key, status, claim_id, claimed_at) \
-                 VALUES ($1, $2, $3, 'sending', gen_random_uuid(), clock_timestamp()) \
-                 ON CONFLICT DO NOTHING RETURNING claim_id",
+                 VALUES ($1, $2, $3, 'sending', $4, clock_timestamp()) \
+                 ON CONFLICT DO NOTHING",
             )
             .bind(delivery.mode.as_str())
             .bind(delivery.chat_id)
             .bind(&delivery.key)
-            .fetch_optional(&mut *tx)
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
-            if let Some(id) = inserted {
+            if inserted.rows_affected() == 1 {
                 tx.commit().await?;
                 return Ok(ClaimOutcome::Claimed(Claim { delivery, id }));
             }
@@ -156,16 +183,17 @@ impl Store {
                 (DeliveryState::Delivered, _) => "delivered",
                 _ => "unknown",
             };
-            let id: Uuid = sqlx::query_scalar(
+            sqlx::query(
                 "UPDATE deliveries SET status = 'sending', prior_status = $4, \
-                   claim_id = gen_random_uuid(), claimed_at = clock_timestamp() \
-                 WHERE mode = $1 AND chat_id = $2 AND idempotency_key = $3 RETURNING claim_id",
+                   claim_id = $5, claimed_at = clock_timestamp() \
+                 WHERE mode = $1 AND chat_id = $2 AND idempotency_key = $3",
             )
             .bind(delivery.mode.as_str())
             .bind(delivery.chat_id)
             .bind(&delivery.key)
             .bind(prior)
-            .fetch_one(&mut *tx)
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
             tx.commit().await?;
             return Ok(ClaimOutcome::Claimed(Claim { delivery, id }));
@@ -473,6 +501,22 @@ mod tests {
         store.confirm(&claim, 1).await.unwrap();
         store.migrate().await.unwrap();
         assert_eq!(state(&store).await, (DeliveryState::Delivered, Some(1)));
+    }
+
+    #[sqlx::test]
+    async fn a_blocked_migration_ends_startup(pool: PgPool) {
+        let mut other_session = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE _sqlx_migrations")
+            .execute(&mut *other_session)
+            .await
+            .unwrap();
+        let store = Store::new(pool.clone());
+        let preparing = store.prepare(Duration::from_millis(200));
+        let result = tokio::time::timeout(Duration::from_secs(3), preparing).await;
+        let error = result.expect("gives up by itself").unwrap_err();
+        assert!(error.contains("DATABASE_URL"), "{error}");
+        other_session.rollback().await.unwrap();
+        store.prepare(Duration::from_secs(3)).await.unwrap();
     }
 
     #[sqlx::test]

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -15,6 +15,7 @@ use axum::routing::post;
 use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -25,6 +26,8 @@ use vietcalendar_bot::store::Store;
 
 pub const AUTH: &str = "test-token";
 pub const HOOK_SECRET: &str = "hook-secret";
+/// The name the mock gives for `getMe`.
+pub const BOT_NAME: &str = "vietcalendar_bot";
 pub const MODERN: &str = "2026-07-28";
 pub const LEGACY: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
 
@@ -101,7 +104,8 @@ impl MockTelegram {
             return (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response();
         }
         let message_id = self.next_message_id.fetch_add(1, Ordering::SeqCst);
-        axum::Json(json!({ "ok": true, "result": { "message_id": message_id } })).into_response()
+        let result = json!({ "message_id": message_id, "username": BOT_NAME });
+        axum::Json(json!({ "ok": true, "result": result })).into_response()
     }
 
     pub fn reply_with(&self, reply: Reply) {
@@ -168,6 +172,7 @@ pub fn calendar_result(solar: &str, lunar: (i32, i32, i32, bool), holiday: bool)
 pub struct Proxy {
     pub port: u16,
     target: String,
+    lose_commit: Arc<AtomicBool>,
     connections: Mutex<Option<JoinSet<()>>>,
 }
 
@@ -176,6 +181,7 @@ impl Proxy {
         let proxy = Self {
             port: 0,
             target,
+            lose_commit: Arc::default(),
             connections: Mutex::new(None),
         };
         let port = proxy.listen(0).await;
@@ -186,15 +192,17 @@ impl Proxy {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let target = self.target.clone();
+        let lose_commit = self.lose_commit.clone();
         let mut tasks = JoinSet::new();
         // Aborting this task drops the listener and, with it, every connection.
         tasks.spawn(async move {
             let mut connections = JoinSet::new();
             while let Ok((mut client, _)) = listener.accept().await {
                 let target = target.clone();
+                let lose_commit = lose_commit.clone();
                 connections.spawn(async move {
                     if let Ok(mut server) = TcpStream::connect(target).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        relay(&mut client, &mut server, &lose_commit).await;
                     }
                 });
             }
@@ -212,6 +220,36 @@ impl Proxy {
 
     pub async fn restore(&self) {
         self.listen(self.port).await;
+    }
+
+    /// Lets the next `COMMIT` take effect, then drops that connection instead
+    /// of passing on the answer.
+    pub fn lose_next_commit(&self) {
+        self.lose_commit.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Copies both ways until either side closes.
+async fn relay(client: &mut TcpStream, server: &mut TcpStream, lose_commit: &AtomicBool) {
+    let (mut sent, mut answered) = (vec![0; 16 * 1024], vec![0; 16 * 1024]);
+    let mut losing = false;
+    loop {
+        tokio::select! {
+            read = client.read(&mut sent) => {
+                let Ok(length @ 1..) = read else { return };
+                let is_commit = sent[..length].windows(6).any(|part| part == b"COMMIT");
+                losing = is_commit && lose_commit.swap(false, Ordering::SeqCst);
+                if server.write_all(&sent[..length]).await.is_err() {
+                    return;
+                }
+            }
+            read = server.read(&mut answered) => {
+                let Ok(length @ 1..) = read else { return };
+                if losing || client.write_all(&answered[..length]).await.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 

@@ -407,6 +407,23 @@ async fn stdio_returns_the_same_bodies_as_rest(_: PgPoolOptions, options: PgConn
     assert_eq!(telegram.count(), 1);
 }
 
+/// AC-001-1
+#[sqlx::test(migrations = false)]
+async fn stdio_rejects_a_key_like_rest(_: PgPoolOptions, options: PgConnectOptions) {
+    let database = options.to_url_lossy().to_string();
+    let server = Server::start(free_port(), &database, "http://127.0.0.1:1").await;
+    let mut client = StdioClient::start(MODERN, &server.url, AUTH).await;
+    let too_long = "k".repeat(201);
+    let rest = server.get(&format!("/deliveries/{too_long}")).await;
+    assert_eq!(rest["error"], "invalid_request");
+    // A URL path cannot carry the first three.
+    for key in ["", ".", "..", &too_long] {
+        let arguments = json!({ "idempotency_key": key });
+        let answer = client.call("get_delivery_status", arguments).await;
+        assert_eq!(answer, (true, rest.clone()), "{key}");
+    }
+}
+
 /// AC-001-4, INV-5
 #[sqlx::test(migrations = false)]
 async fn stdio_survives_a_missing_service_and_a_wrong_token(
@@ -513,4 +530,30 @@ async fn sigterm_finishes_the_send_in_progress(_: PgPoolOptions, options: PgConn
             .unwrap()
             .success()
     );
+}
+
+/// AC-003-4: the send outlives its caller, also during shutdown.
+#[sqlx::test(migrations = false)]
+async fn sigterm_waits_for_a_send_whose_caller_left(_: PgPoolOptions, options: PgConnectOptions) {
+    let telegram = MockTelegram::start().await;
+    let database = options.to_url_lossy().to_string();
+    let mut server = Server::start(free_port(), &database, &telegram.url).await;
+    let gate = Arc::new(Semaphore::new(0));
+    telegram.reply_with(Reply::AcceptAfter(gate.clone()));
+    let sending = tokio::spawn(server.send(json!({ "text": "x", "idempotency_key": KEY })));
+    eventually("Telegram has the request", async || telegram.count() == 1).await;
+    sending.abort();
+    // Long enough for the server to notice, or the open connection keeps it running.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    server.signal("TERM").await;
+    let early = tokio::time::timeout(Duration::from_millis(500), server.child.wait()).await;
+    assert!(early.is_err(), "exited before the send finished: {early:?}");
+    gate.add_permits(1);
+    let ended = tokio::time::timeout(Duration::from_secs(5), server.child.wait()).await;
+    assert!(ended.expect("exits after the send").unwrap().success());
+
+    let server = Server::start(free_port(), &database, &telegram.url).await;
+    let delivery = server.get(&format!("/deliveries/{KEY}")).await;
+    assert_eq!(delivery["status"], "delivered");
 }

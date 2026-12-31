@@ -12,6 +12,7 @@ Sources: [spec.md](./spec.md), [decisions.md](./decisions.md)
 | REQ-001 / AC-001-1..AC-001-3, REQ-003 / AC-003-1..AC-003-5, REQ-004 / AC-004-1..AC-004-4, REQ-006 / AC-006-3 | `src/service.rs`, `src/mcp.rs`, `src/handlers.rs`, `tests/common/mod.rs`, `tests/integration_test.rs` | `service.rs` implements the five operations once. `mcp.rs` exposes them as `rmcp` tools, and `handlers.rs` as REST routes plus the webhook, `/health`, and OpenAPI. |
 | REQ-001 / AC-001-2, AC-001-4, REQ-002 / AC-002-2..AC-002-4, REQ-006 / AC-006-2 | `src/main.rs`, `src/remote.rs`, `tests/cli_test.rs` | Subcommands `serve` (default), `mcp`, `check`, and `webhook set\|info\|delete`. `remote.rs` is the REST client used by `mcp`. |
 | REQ-005 / AC-005-1, REQ-006 / AC-006-1 | `Dockerfile`, `.dockerignore`, `docs/deployment.md`, `README.md` | Non-root `linux/arm64` image, cluster setup steps for the owner including the `arm64` node selector, and the example agent workflow. |
+| REQ-006 / AC-006-1 | `.github/workflows/ci.yml` | On an `arm64` runner, lint and test every push to `main`, version tag, and pull request. Except for pull requests, publish the image to `ghcr.io` and check its architecture and user. |
 | REQ-005 / AC-005-2 | `src/agent_connector.rs` (new) | `BLOCKED` pending `REQ-005 [PROVISIONAL]`; not created until the owner selects a vendor. |
 
 `service.rs`, `store.rs`, `formatter.rs`, and `models.rs` do not import `mcp.rs`, `handlers.rs`, or `main.rs`.
@@ -52,6 +53,8 @@ Sources: [spec.md](./spec.md), [decisions.md](./decisions.md)
 ### Errors
 
 REST returns the status with `{ "error": "<code>", "message": "<detail>" }`. MCP returns the same body as a tool result with `isError: true`, so the agent's model can read it; JSON-RPC errors are used only for protocol faults such as an unknown tool. The `401` body is `{ "error": "unauthorized" }`.
+
+Over `stdio`, the answer from the service can also be lost on the way, usually because of a proxy. For `send_message`, a lost connection, an unreadable `2xx`, or a `5xx` that is not from the service becomes `delivery_unknown`, because the message may have been posted. `service_unavailable` means that nothing was sent: the connection failed, or a proxy refused with a `4xx`. The other operations always report `service_unavailable`.
 
 | Status | Codes |
 | --- | --- |
@@ -102,12 +105,14 @@ CREATE TABLE inbox (
 3. In a task that outlives the caller's connection, so a disconnect cannot hide the outcome, call `sendMessage` with a 5-second connect limit and a 10-second total limit. In `dry_run` mode, skip the call and use `message_id: -1`.
 4. Record the result with `UPDATE` or `DELETE` restricted to this `claim_id`.
 
+If step 2 fails, the claim may still have been committed with only the answer lost. The service then releases that `claim_id` once, within 2 seconds, so an unused claim does not block the key.
+
 A `sending` row whose `claimed_at` is more than 60 seconds old counts as `unknown` wherever it is read, so a crash needs no cleanup job. A send without a key skips the ledger and does not need the database.
 
 ### Invariants and transitions
 
 - INV-1: For one `(mode, chat_id, idempotency_key)`, at most one claim is active, and with `force: false` no Telegram request starts while the row is `sending`, `delivered`, or `unknown`.
-- INV-2: The claim is committed before the Telegram request starts, and it is released only when Telegram certainly did not accept the message: a `4xx` answer, or a connection that was never established.
+- INV-2: The claim is committed before the Telegram request starts, and it is released only when Telegram certainly did not accept the message: a `4xx` answer, a connection that was never established, or a request that was never started because claiming failed.
 - INV-3: Each `update_id` takes effect at most once, and the inbox holds at most 100 rows after every commit, including concurrent ones.
 - INV-4: In `dry_run` mode, `serve` sends no Telegram request. In both modes, only allowlisted chats receive messages or appear in the inbox.
 - INV-5: Only `serve` opens a database connection, and no durable state exists outside PostgreSQL.
@@ -119,6 +124,7 @@ A `sending` row whose `claimed_at` is more than 60 seconds old counts as `unknow
 | `Sending` | Telegram accepts | `Delivered(new_id)` | Store `message_id` and `delivered_at`; return `delivered` or `dry_run_preview`. |
 | `Sending` | `4xx`, or never connected | `Absent`, or the prior state after a forced send | Delete the row or restore `prior_status`; return `502` (`INV-2`). |
 | `Sending` | Timeout, lost connection, or `5xx` | `Unknown` | Return `504` `delivery_unknown`. |
+| `Sending` | The claim's `COMMIT` answer is lost | `Absent`, or the prior state after a forced send | Release the unused claim; return `503`. If the release fails too, the key reads as `unknown` after 60 s (`INV-2`). |
 | `Sending` | Telegram accepts, but recording fails | `Sending`, then `Unknown` after 60 s | Log the `message_id`; return `504` `delivery_unknown`. |
 | `Sending` | Crash at any point | `Unknown` after 60 s | No action needed; later calls read it as `unknown`. |
 | `Delivered(id)` | `send_message`, `force: false` | `Delivered(id)` | `already_delivered` with `id`; no Telegram call (`INV-1`). |
@@ -137,8 +143,9 @@ The inbox transaction takes a PostgreSQL advisory lock, because two concurrent i
 - **MCP server settings:** `legacy_session_mode: false` and `json_response: true`, so older clients work without server-side sessions; loopback plus `PUBLIC_HOSTS` as allowed hosts; and `enforce_origin_validation` with an empty list, which rejects every `Origin`.
 - **Webhook answers:** `401` for a bad secret; `503` only when an update from an allowlisted chat could not be recorded; `200` for everything else, including bodies that are not a recognizable text message.
 - **Calendar lookup:** 3-second total limit. The result is decoded from `result.content[0].text`; a JSON-RPC `error` arrives with HTTP `200` and counts as a failure.
-- **Database:** Startup waits up to 10 seconds, then exits. At runtime the pool waits up to 3 seconds for a connection before returning `503`, and reconnects by itself. Connection errors are reported without the URL.
-- **Shutdown:** On `SIGTERM`, stop accepting requests and allow 15 seconds for those in progress. Any send cut off after that becomes `Unknown`.
+- **Commands for other bots:** `/today@name` is answered only when `name` is this bot's username, ignoring case; otherwise the message is stored like any other text. The service learns its username with one `getMe` call when it first needs it. If that call fails, or in `dry_run` mode, it answers any name.
+- **Database:** Startup waits up to 10 seconds for a connection and up to 30 seconds for the migrations, then exits. At runtime the pool waits up to 3 seconds for a connection before returning `503`, and reconnects by itself. Connection errors are reported without the URL.
+- **Shutdown:** On `SIGTERM`, stop accepting requests and allow 15 seconds for those in progress, including sends whose callers have disconnected. Any send cut off after that becomes `Unknown`.
 - **Kubernetes probes:** `GET /health` does not check the database, so a PostgreSQL restart does not restart the bot.
 
 ## Dependencies and unresolved design work

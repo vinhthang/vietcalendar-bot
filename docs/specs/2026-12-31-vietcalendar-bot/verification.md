@@ -8,9 +8,9 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-001-1 (REQ-001)
 
-- Method: In `tests/integration_test.rs` and `tests/cli_test.rs`, call `tools/list` and each tool over `POST /mcp` and `stdio`, once with `2026-07-28` metadata and once after `initialize` with each of `2025-03-26`, `2025-06-18`, and `2025-11-25`. Compare each result with the matching REST response, and compare the paths in `/api-docs/openapi.json` with the registered `/api/v1/*` routes.
-- Expected outcome: Exactly five tools, equal JSON bodies on every path, and an OpenAPI `3.1.0` document that covers every route.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: In `tests/integration_test.rs` and `tests/cli_test.rs`, call `tools/list` and each tool over `POST /mcp` and `stdio`, once with `2026-07-28` metadata and once after `initialize` with each of `2025-03-26`, `2025-06-18`, and `2025-11-25`. Compare each result with the matching REST response, and compare the paths in `/api-docs/openapi.json` with the registered `/api/v1/*` routes. Over `stdio`, look up an empty key, `.`, `..`, and a 201-character key.
+- Expected outcome: Exactly five tools, equal JSON bodies on every path, and an OpenAPI `3.1.0` document that covers every route. Invalid keys get the same body as over REST.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ### AC-001-2 (REQ-001)
 
@@ -26,9 +26,9 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-001-4 (REQ-001)
 
-- Method: Run `vietcalendar-bot mcp` with `DATABASE_URL` unset (`INV-5`), and call a tool with the service stopped, with a wrong token, and then with the service running and a correct token.
-- Expected outcome: `service_unavailable` and `unauthorized` tool errors without the process exiting; the last call succeeds.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: Run `vietcalendar-bot mcp` with `DATABASE_URL` unset (`INV-5`), and call a tool with the service stopped, with a wrong token, and then with the service running and a correct token. Answer a `stdio` call with a proxy page and a `4xx` status.
+- Expected outcome: `service_unavailable` and `unauthorized` tool errors without the process exiting; the last call succeeds. The proxy refusal is `service_unavailable`.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ### AC-002-1 (REQ-002)
 
@@ -74,9 +74,9 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-003-4 (REQ-003)
 
-- Method: Make the mock time out, drop the connection after reading the request, and answer `500`; make the database fail after Telegram accepts; and stop the process between claim and result, then age the claim past 60 seconds. After each, read the status and repeat with `force: false` and `force: true` (`INV-1`, `INV-2`). Also finish a send whose claim was already replaced by a forced one.
-- Expected outcome: Waiting callers get `504`, the status is `unknown`, `force: false` gets `409` with no new request, and `force: true` sends once. The replaced claim changes nothing.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: Make the mock time out, drop the connection after reading the request, and answer `500`; make the database fail after Telegram accepts; and stop the process between claim and result, then age the claim past 60 seconds. After each, read the status and repeat with `force: false` and `force: true` (`INV-1`, `INV-2`). Also finish a send whose claim was already replaced by a forced one. Over `stdio`, lose the service's answer to a send: no answer, a proxy `502` or `504`, a truncated body, and a body that is not JSON. Disconnect the caller and stop the process while Telegram is still answering.
+- Expected outcome: Waiting callers get `504`, the status is `unknown`, `force: false` gets `409` with no new request, and `force: true` sends once. The replaced claim changes nothing. A lost `stdio` answer is `delivery_unknown` for a send only. The abandoned send is recorded as `delivered` before the process exits.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ### AC-003-5 (REQ-003)
 
@@ -86,9 +86,9 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-004-1 (REQ-004)
 
-- Method: Post `/start`, `/today`, and `/today@name` updates with a mock calendar result for an ordinary day, a leap month, and lunar February 30.
-- Expected outcome: Replies contain the solar date, lunar date, leap-month status, and holiday status from the mock, HTML-escaped.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: Post `/start`, `/today`, and `/today@name` updates with a mock calendar result for an ordinary day, a leap month, and lunar February 30. Post both commands addressed to another bot, and one addressed to this bot while `getMe` fails.
+- Expected outcome: Replies contain the solar date, lunar date, leap-month status, and holiday status from the mock, HTML-escaped. Commands for another bot get no reply; the last one does.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ### AC-004-2 (REQ-004)
 
@@ -98,9 +98,9 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-004-3 (REQ-004)
 
-- Method: Store messages, list and acknowledge them twice, acknowledge an unknown ID, and list with limits 0, 1, 100, and 101. Fill the inbox to 100 with and without acknowledged entries, then add one, then add several concurrently (`INV-3`).
-- Expected outcome: Oldest-first items with every documented field, `404` for the unknown ID, `400` for limits 0 and 101, the documented eviction order, and never more than 100 rows.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: Store messages, list and acknowledge them twice, acknowledge an unknown ID, and list with limits 0, 1, 100, and 101. Fill the inbox to 100 with and without acknowledged entries, then add one, then add several concurrently (`INV-3`). Post a command addressed to another bot.
+- Expected outcome: Oldest-first items with every documented field, `404` for the unknown ID, `400` for limits 0 and 101, the documented eviction order, and never more than 100 rows. That command is stored as a message.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ### AC-004-4 (REQ-004)
 
@@ -122,21 +122,21 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-006-1 (REQ-006)
 
-- Method: Build the image natively on `arm10` with `podman build`, limited to 2 CPUs and 4 GB, and inspect its architecture and user. Start it against an empty PostgreSQL 18, create a delivery, a processed update, and an inbox entry, then replace the container and read them back (`INV-5`). Inspect the pod example in `docs/deployment.md`.
-- Expected outcome: The image architecture is `arm64`, the user is not root, the example sets `kubernetes.io/arch: arm64`, migrations run once, and every record is still present.
+- Method: Build the image natively on `arm10` with `podman build`, limited to 2 CPUs and 4 GB, and inspect its architecture and user. Start it against an empty PostgreSQL 18, create a delivery, a processed update, and an inbox entry, then replace the container and read them back (`INV-5`). Inspect the pod example in `docs/deployment.md`. Build and publish the image with `.github/workflows/ci.yml`, and pull it on `arm10`.
+- Expected outcome: The image architecture is `arm64`, the user is not root, the example sets `kubernetes.io/arch: arm64`, migrations run once, and every record is still present. The published image starts on `arm10`.
 - Execution: [Run 2](#run-2--2026-12-31)
 
 ### AC-006-2 (REQ-006)
 
-- Method: Start `serve` with `DATABASE_URL` unset, empty, and naming an unreachable host with a recognizable password.
-- Expected outcome: Non-zero exit within 15 seconds, output that names `DATABASE_URL`, and no occurrence of the password.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: Start `serve` with `DATABASE_URL` unset, empty, and naming an unreachable host with a recognizable password. Hold a lock that the migrations need.
+- Expected outcome: Non-zero exit within 15 seconds, output that names `DATABASE_URL`, and no occurrence of the password. The blocked migration ends with an error naming `DATABASE_URL`.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ### AC-006-3 (REQ-006)
 
-- Method: Stop PostgreSQL while `serve` runs, call each operation, the webhook, and `GET /health`, then start it again and repeat a send and the webhook delivery.
-- Expected outcome: `503` `storage_unavailable` with zero Telegram requests for keyed sends, `503` from the webhook, and `200` from `/health`; both succeed after recovery without restarting `serve`.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Method: Stop PostgreSQL while `serve` runs, call each operation, the webhook, and `GET /health`, then start it again and repeat a send and the webhook delivery. Lose the answer to the `COMMIT` of a claim, for a new key and for a forced send (`INV-2`).
+- Expected outcome: `503` `storage_unavailable` with zero Telegram requests for keyed sends, `503` from the webhook, and `200` from `/health`; both succeed after recovery without restarting `serve`. After a lost claim, the key keeps its earlier state and the next send posts.
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31)
 
 ## Execution evidence
 
@@ -173,6 +173,24 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
   ```
 - Result: AC-006-1 `PASS`.
 - A separate live smoke test printed 29 of 29 checks as passing against real Telegram and the live calendar; see [the report](../../live-test-report.md). Its exit status was not captured, so it is not the pass record for any criterion.
+
+### Run 3 — 2026-12-31
+
+- Checked: REQ-001..REQ-004, AC-005-1, AC-006-2, AC-006-3 (Task 8; Rust 1.101 and PostgreSQL 18 containers on `oracle10`)
+- Commands:
+  - `cargo test --no-fail-fast` before the fixes (exit code: `101`): 7 failed, 98 passed
+  - `cargo test --no-fail-fast`, one process for each test target (exit code: `0`)
+  - `cargo clippy --all-targets -- -D warnings` (exit code: `0`)
+  - `cargo fmt --check` (exit code: `0`)
+  - `cargo audit` (exit code: `0`): no advisories in 298 crates
+- Output excerpt:
+  ```text
+  test result: ok. 64 passed; 0 failed; 0 ignored   (unit)
+  test result: ok. 11 passed; 0 failed; 0 ignored   (tests/cli_test.rs)
+  test result: ok. 2 passed; 0 failed; 0 ignored    (tests/dependency_policy.rs)
+  test result: ok. 28 passed; 0 failed; 0 ignored   (tests/integration_test.rs)
+  ```
+- Result: AC-001-1..AC-001-4 `PASS`, AC-002-1..AC-002-4 `PASS`, AC-003-1..AC-003-5 `PASS`, AC-004-1..AC-004-4 `PASS`, AC-005-1 `PASS`, AC-006-2 `PASS`, AC-006-3 `PASS`.
 
 ## Real-world observations
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
+use tokio::sync::{OnceCell, RwLock};
 
 use crate::config::ServeConfig;
 use crate::error::AppError;
@@ -13,13 +14,12 @@ use crate::formatter;
 use crate::models::{
     AckInboxRequest, AckResponse, BotStatus, DeliveryStatusRequest, DeliveryStatusResponse,
     InboxResponse, ListInboxRequest, Mode, SendMessageRequest, SendMessageResponse, SendStatus,
-    ToolCall,
+    ToolCall, check_key,
 };
 use crate::store::{Claim, ClaimOutcome, DeliveryKey, NewMessage, Store};
 use crate::telegram::{OutgoingMessage, SendError, Telegram};
 use crate::vietcalendar::{Calendar, Today};
 
-const MAX_KEY_CHARS: usize = 200;
 const DEFAULT_INBOX_LIMIT: i64 = 50;
 const MAX_INBOX_LIMIT: i64 = 100;
 const DRY_RUN_MESSAGE_ID: i64 = -1;
@@ -40,6 +40,9 @@ struct Inner {
     calendar: Calendar,
     vietcalendar_url: String,
     store: Store,
+    username: OnceCell<String>,
+    /// Every send holds this for reading, so `finish_sends` can wait for all.
+    sends: Arc<RwLock<()>>,
 }
 
 impl Service {
@@ -56,6 +59,8 @@ impl Service {
             calendar: Calendar::new(&config.vietcalendar_url)?,
             vietcalendar_url: config.vietcalendar_url.clone(),
             store,
+            username: OnceCell::new(),
+            sends: Arc::default(),
         })))
     }
 
@@ -97,11 +102,21 @@ impl Service {
         // Dropping this future when the caller disconnects must not drop the
         // Telegram request, or its outcome would be lost.
         let service = self.clone();
-        let sending = tokio::spawn(async move { service.send(request).await });
+        let running = self.0.sends.clone().read_owned().await;
+        let sending = tokio::spawn(async move {
+            let _running = running;
+            service.send(request).await
+        });
         sending.await.unwrap_or_else(|error| {
             tracing::error!(%error, "send task ended early");
             Err(AppError::DeliveryUnconfirmed)
         })
+    }
+
+    /// Waits for sends whose callers have left. Call it once no request can
+    /// arrive any more.
+    pub async fn finish_sends(&self) {
+        drop(self.0.sends.write().await);
     }
 
     async fn send(&self, request: SendMessageRequest) -> Result<SendMessageResponse, AppError> {
@@ -113,7 +128,8 @@ impl Service {
         let claim = match &request.idempotency_key {
             None => None,
             Some(key) => {
-                let delivery = self.delivery_key(chat_id, key)?;
+                check_key(key)?;
+                let delivery = self.delivery_key(chat_id, key);
                 let force = request.force.unwrap_or(false);
                 match self.0.store.claim(delivery, force).await? {
                     ClaimOutcome::Claimed(claim) => Some(claim),
@@ -206,8 +222,9 @@ impl Service {
         &self,
         request: DeliveryStatusRequest,
     ) -> Result<DeliveryStatusResponse, AppError> {
+        check_key(&request.idempotency_key)?;
         let chat_id = self.chat_or_default(request.chat_id)?;
-        let delivery = self.delivery_key(chat_id, &request.idempotency_key)?;
+        let delivery = self.delivery_key(chat_id, &request.idempotency_key);
         self.0.store.delivery(&delivery).await
     }
 
@@ -241,20 +258,32 @@ impl Service {
         })
     }
 
-    fn delivery_key(&self, chat_id: i64, key: &str) -> Result<DeliveryKey, AppError> {
-        let length = key.chars().count();
-        let addressable = !matches!(key, "." | "..") && !key.chars().any(char::is_control);
-        if length == 0 || length > MAX_KEY_CHARS || !addressable {
-            return Err(AppError::InvalidRequest(format!(
-                "idempotency_key must have 1 to {MAX_KEY_CHARS} characters, without control \
-                 characters, and must not be . or .."
-            )));
-        }
-        Ok(DeliveryKey {
+    fn delivery_key(&self, chat_id: i64, key: &str) -> DeliveryKey {
+        DeliveryKey {
             mode: self.mode(),
             chat_id,
             key: key.to_owned(),
-        })
+        }
+    }
+
+    /// Whether `/command@name` is meant for this bot. In a group, the bot can
+    /// also see commands for others.
+    async fn is_own_name(&self, name: &str) -> bool {
+        let Some(telegram) = &self.0.telegram else {
+            return true;
+        };
+        match self
+            .0
+            .username
+            .get_or_try_init(|| telegram.username())
+            .await
+        {
+            Ok(own) => own.eq_ignore_ascii_case(name),
+            Err(error) => {
+                tracing::warn!(error, "cannot learn the bot's name, so answering anyway");
+                true
+            }
+        }
     }
 
     /// Handles one webhook body. An error means the update was not recorded
@@ -283,7 +312,12 @@ impl Service {
         // to such a thread fails.
         let message_thread_id = message_thread_id.filter(|_| is_topic_message);
 
-        if let Some(command) = Command::parse(&text) {
+        let command = match Command::parse(&text) {
+            Some((command, None)) => Some(command),
+            Some((command, Some(name))) if self.is_own_name(name).await => Some(command),
+            _ => None,
+        };
+        if let Some(command) = command {
             if !self.0.store.record_update(update_id).await? {
                 return Ok(());
             }
@@ -363,13 +397,17 @@ enum Command {
 
 impl Command {
     /// Accepts `/today`, `/today@name`, and either followed by arguments.
-    fn parse(text: &str) -> Option<Self> {
+    /// Returns the name as well.
+    fn parse(text: &str) -> Option<(Self, Option<&str>)> {
         let word = text.split_whitespace().next()?.strip_prefix('/')?;
-        let name = word.split('@').next()?;
-        if name.eq_ignore_ascii_case("start") {
-            Some(Self::Start)
-        } else if name.eq_ignore_ascii_case("today") {
-            Some(Self::Today)
+        let (command, bot) = match word.split_once('@') {
+            Some((command, bot)) => (command, Some(bot)),
+            None => (word, None),
+        };
+        if command.eq_ignore_ascii_case("start") {
+            Some((Self::Start, bot))
+        } else if command.eq_ignore_ascii_case("today") {
+            Some((Self::Today, bot))
         } else {
             None
         }

@@ -45,7 +45,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 - Re-implementing solar-to-lunar conversion (owned by `vietcalendar`).
 - Requiring a live `@BotFather` token or outbound internet access to run tests or `dry_run` previews. Tests do need a disposable local PostgreSQL 18.
 - The deprecated MCP HTTP+SSE transport (`GET /mcp/sse`, `POST /mcp/message`).
-- Publishing the image, creating the database, role, Secret, or public hostname, and editing the `fleet` Helm release. The owner does these using `docs/deployment.md`.
+- Creating the database, role, Secret, or public hostname, editing the `fleet` Helm release, and deploying. The owner does these using `docs/deployment.md`.
 
 ## Requirements
 
@@ -122,3 +122,4 @@ Owner-deferred question: the AI agent vendor — see [REQ-005](#req-005-vendor-s
 - 2026-12-31: Requirements revised in place while in `Planning`, after a specification review returned 13 blocking findings on commit `efec463`. The owner supplied three decisions: PostgreSQL on the arm10 cluster for state and hosting, dropping `/mcp/sse`, and reporting unconfirmed sends as `unknown`. `REQ-001..REQ-005` keep their IDs, and `REQ-006` is new. Implementation has not been authorized.
 - 2026-12-31: `REQ-006` and `AC-006-1` narrowed in place, while in `Planning`, from two image architectures to `linux/arm64` only, as agreed by the owner. The owner also reported having a bot token from `@BotFather`; its value is not recorded in this repository. Implementation has not been authorized.
 - 2026-12-31: `Planning -> In-Progress`. The owner replied "approved" to "accept the spec, with code and tests on `oracle10` and the image on `arm10`". This covers `REQ-001..REQ-004`, `AC-005-1`, and `REQ-006` (Tasks 1, 2, 3, 4, 6, and 7). It does not cover `AC-005-2` (Task 5), commits, pushes, publishing, or deployment.
+- 2026-12-31: Scope extended without changing any `REQ` or `AC` text. After a [code review](../../code-review.md), the owner asked to "fix the issues in the review file, then push to a new github repository, update the github build ci, so that I could deploy to the arm10 k8s". This authorizes Tasks 8 and 9, commits, the push, and publishing the image from GitHub Actions, so publishing is no longer a non-goal. Deployment stays with the owner. Status remains `In-Progress`.

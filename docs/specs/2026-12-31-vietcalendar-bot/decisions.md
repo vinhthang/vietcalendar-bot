@@ -10,10 +10,10 @@ These choices were fixed by the owner or by the environment, so they have no ADR
 
 - **External agent, no embedded LLM or scheduler.** The owner stated that "the agent likely will be on it own" and has not chosen a vendor. The service therefore offers generic operations over MCP and REST, and the vendor connector stays `[PROVISIONAL]` (`REQ-005`).
 - **PostgreSQL on the arm10 cluster.** Owner decision. It replaces the earlier JSON snapshot file, which lost state on container replacement and let two processes overwrite each other.
-- **`arm64`-only image.** Owner decision. The cluster also has an `amd64` node, `amd11`, so the pod needs a node selector. A second architecture would add a Rust build to every release without real failover, because PostgreSQL runs only on `arm10`. The `vietcalendar` workflow sets no build platform and so produces `amd64` on `ubuntu-latest`; it cannot be copied unchanged.
+- **`arm64`-only image.** Owner decision. The cluster also has an `amd64` node, `amd11`, so the pod needs a node selector. A second architecture would add a Rust build to every release without real failover, because PostgreSQL runs only on `arm10`. The `vietcalendar` workflow sets no build platform and so produces `amd64` on `ubuntu-latest`; it cannot be copied unchanged. `.github/workflows/ci.yml` therefore tests and builds on the `arm64` runner `ubuntu-24.04-arm`.
 - **`stdio` forwards to the service.** PostgreSQL is a `ClusterIP` Service, so a process on the owner's laptop cannot reach it. `vietcalendar-bot mcp` calls the REST API with the Bearer token instead, which also keeps database credentials inside the cluster and makes a second binary unnecessary.
 - **Mode is part of the delivery key.** Without it, a preview made before `@BotFather` registration would block the first real post with the same key.
-- **Rust, Axum, Tokio, Clap, and Utoipa** follow `vietcalendar`, so both services build and run the same way. Utoipa 5 emits only OpenAPI 3.1.
+- **Rust, Axum, Tokio, Clap, and Utoipa** follow `vietcalendar`, so both services build and run the same way. Utoipa emits OpenAPI 3.1. This service uses Utoipa 6, because the Swagger UI crate for Utoipa 5 builds with a `zip` version that has six security advisories.
 
 ## ADR-001: Official MCP SDK instead of hand-written JSON-RPC
 

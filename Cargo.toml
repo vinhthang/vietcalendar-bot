@@ -20,9 +20,9 @@ time = { version = "0.3", features = ["formatting", "macros", "parsing", "serde"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-utoipa = { version = "5.5", features = ["axum_extras", "time"] }
-utoipa-swagger-ui = { version = "9", features = ["axum", "vendored"] }
-uuid = "1"
+utoipa = { version = "6", features = ["axum_extras", "time"] }
+utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "process"] }

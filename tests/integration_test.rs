@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{
-    App, HOOK_SECRET, LEGACY, MODERN, Proxy, Reply, calendar_result, eventually, text_update,
+    App, BOT_NAME, HOOK_SECRET, LEGACY, MODERN, Proxy, Reply, calendar_result, eventually,
+    text_update,
 };
 use reqwest::Method;
 use serde_json::{Value, json};
@@ -761,8 +762,41 @@ async fn today_and_start_are_answered(pool: PgPool) {
     }
     assert_eq!(app.webhook(&text_update(9, 42, "/start")).await, 200);
     assert!(app.telegram.last_text().contains("/today"));
-    assert_eq!(app.telegram.count(), 4);
+    // Four replies, and one `getMe` to learn the bot's own name.
+    assert_eq!(app.telegram.count(), 5);
     assert_eq!(app.get("/inbox").await.1["total_buffered"], 0);
+}
+
+/// AC-004-1, AC-004-3
+#[sqlx::test]
+async fn a_command_for_another_bot_is_ordinary_text(pool: PgPool) {
+    let app = App::start(pool.clone(), &[]).await;
+    for (id, command) in [(1, "/today@other_bot"), (2, "/start@other_bot now")] {
+        assert_eq!(app.webhook(&text_update(id, -100, command)).await, 200);
+    }
+    let sends = || {
+        let requests = app.telegram.requests();
+        let sends = requests
+            .iter()
+            .filter(|(method, _)| method == "sendMessage");
+        sends.count()
+    };
+    assert_eq!(sends(), 0);
+    let inbox = app.get("/inbox").await.1;
+    assert_eq!(inbox["items"][0]["text"], "/today@other_bot");
+    assert_eq!(inbox["total_buffered"], 2);
+
+    // Usernames ignore case, and the name is asked for only once.
+    let own = format!("/start@{}", BOT_NAME.to_uppercase());
+    assert_eq!(app.webhook(&text_update(3, -100, &own)).await, 200);
+    assert_eq!((sends(), app.telegram.count()), (1, 2));
+
+    // Without an answer to `getMe`, the bot still answers.
+    let app = App::start(pool, &[]).await;
+    app.telegram.reply_with(Reply::Answer(500, json!({})));
+    assert_eq!(app.webhook(&text_update(4, -100, &own)).await, 200);
+    let methods: Vec<_> = app.telegram.requests().into_iter().map(|r| r.0).collect();
+    assert_eq!(methods, ["getMe", "sendMessage"]);
 }
 
 #[sqlx::test]
@@ -1065,6 +1099,31 @@ async fn losing_the_database_is_reported_and_recovers(
     );
     assert_eq!(app.webhook(&message).await, 200);
     assert_eq!(app.get("/inbox").await.1["total_buffered"], 1);
+}
+
+/// AC-006-3, INV-2
+#[sqlx::test]
+async fn a_claim_whose_commit_answer_was_lost_does_not_block_the_key(
+    _pool: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let (app, proxy) = app_with_fragile_database(options, &[]).await;
+    let mut request = json!({ "text": "x", "idempotency_key": KEY });
+    let mut before = json!({ "status": "not_found" });
+    for sends in [0, 1] {
+        proxy.lose_next_commit();
+        let (status, error) = app.send(request.clone()).await;
+        assert_eq!(
+            (status, &error["error"]),
+            (503, &json!("storage_unavailable"))
+        );
+        assert_eq!(app.telegram.count(), sends);
+        assert_eq!(app.delivery(KEY).await, before);
+
+        assert_eq!(app.send(request.clone()).await.1["status"], "delivered");
+        before = app.delivery(KEY).await;
+        request["force"] = json!(true);
+    }
 }
 
 /// AC-003-4, INV-2

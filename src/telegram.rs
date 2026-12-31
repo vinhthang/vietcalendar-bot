@@ -107,6 +107,14 @@ impl Telegram {
         self.administer("getMe", json!({})).await
     }
 
+    /// The bot's own name, without the `@`.
+    pub async fn username(&self) -> Result<String, String> {
+        let me = self.get_me().await?;
+        let name = me["username"].as_str();
+        name.map(str::to_owned)
+            .ok_or_else(|| "Telegram did not name the bot".into())
+    }
+
     pub async fn set_webhook(&self, url: &str, secret: &Secret) -> Result<Value, String> {
         let body = json!({
             "url": url,

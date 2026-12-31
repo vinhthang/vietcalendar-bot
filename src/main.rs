@@ -81,7 +81,7 @@ async fn serve(env: &Env) -> Result<(), Failure> {
 
     let store = Store::connect(&config.database_url).await?;
     let service = Service::new(&config, store)?;
-    let app = handlers::router(&config, service);
+    let app = handlers::router(&config, service.clone());
     let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, config.port)).await?;
     tracing::info!(
         address = %listener.local_addr()?,
@@ -100,12 +100,17 @@ async fn serve(env: &Env) -> Result<(), Failure> {
         tracing::info!("shutting down");
         let _ = stopping.send(());
     });
+    let finished = async {
+        server.await?;
+        service.finish_sends().await;
+        std::io::Result::Ok(())
+    };
     let limit = async {
         let _ = stopped.await;
         tokio::time::sleep(SHUTDOWN_LIMIT).await;
     };
     tokio::select! {
-        result = server => result?,
+        result = finished => result?,
         () = limit => tracing::warn!("requests still running at the shutdown limit were cut off"),
     }
     Ok(())
