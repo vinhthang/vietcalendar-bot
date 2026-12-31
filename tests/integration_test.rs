@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use common::{
     App, BOT_NAME, HOOK_SECRET, LEGACY, MODERN, Proxy, Reply, calendar_result, eventually,
-    text_update,
+    group_update, redis, redis_url, some_chat, text_update,
 };
+use redis::AsyncCommands;
 use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -34,6 +35,10 @@ async fn age_claims(pool: &PgPool) {
 async fn mcp_and_rest_return_the_same_bodies(pool: PgPool) {
     let app = App::start(pool, &[DRY_RUN]).await;
     assert_eq!(app.webhook(&text_update(1, 42, "hello")).await, 200);
+    for (update_id, chat_id) in [(2, 4), (3, 5), (4, 6)] {
+        let register = text_update(update_id, chat_id, "/register");
+        assert_eq!(app.webhook(&register).await, 200);
+    }
     app.send(json!({ "text": "x", "idempotency_key": KEY }))
         .await;
 
@@ -101,6 +106,19 @@ async fn mcp_and_rest_return_the_same_bodies(pool: PgPool) {
             400,
         ),
         (
+            "list_users",
+            json!({ "limit": 1, "after_chat_id": 4 }),
+            get("/users?limit=1&after_chat_id=4"),
+            200,
+        ),
+        ("list_users", json!({}), get("/users"), 200),
+        (
+            "list_users",
+            json!({ "limit": 101 }),
+            get("/users?limit=101"),
+            400,
+        ),
+        (
             "ack_inbox",
             json!({ "update_id": 1 }),
             post("/inbox/1/ack", &Value::Null),
@@ -130,7 +148,7 @@ async fn mcp_and_rest_return_the_same_bodies(pool: PgPool) {
 
 /// AC-001-1
 #[sqlx::test]
-async fn both_protocol_eras_list_exactly_five_tools(pool: PgPool) {
+async fn both_protocol_eras_list_exactly_six_tools(pool: PgPool) {
     let app = App::start(pool, &[]).await;
     for version in LEGACY {
         let params = json!({
@@ -164,6 +182,7 @@ async fn both_protocol_eras_list_exactly_five_tools(pool: PgPool) {
                 "get_bot_status",
                 "get_delivery_status",
                 "list_inbox",
+                "list_users",
                 "send_message"
             ]
         );
@@ -224,10 +243,14 @@ async fn openapi_describes_every_route(pool: PgPool) {
             "get /api/v1/deliveries/{key}",
             "get /api/v1/inbox",
             "get /api/v1/status",
+            "get /api/v1/users",
             "post /api/v1/inbox/{update_id}/ack",
             "post /api/v1/messages",
         ]
     );
+    let parameters = document["paths"]["/api/v1/users"]["get"]["parameters"].as_array();
+    let names: Vec<_> = parameters.unwrap().iter().map(|p| &p["name"]).collect();
+    assert_eq!(names, ["limit", "after_chat_id"]);
     let swagger = app
         .http
         .get(format!("{}/swagger-ui/", app.url))
@@ -246,6 +269,7 @@ async fn requests_without_the_exact_token_change_nothing(pool: PgPool) {
         (Method::POST, "/api/v1/messages", Some(send.clone())),
         (Method::GET, "/api/v1/deliveries/k", None),
         (Method::GET, "/api/v1/inbox", None),
+        (Method::GET, "/api/v1/users", None),
         (Method::POST, "/api/v1/inbox/1/ack", None),
         (
             Method::POST,
@@ -354,6 +378,7 @@ async fn dry_run_previews_without_contacting_telegram(pool: PgPool) {
                 "allowed_chats_count": 2,
                 "storage_ok": true,
                 "inbox_pending": 0,
+                "registered_users_count": 0,
                 "vietcalendar_url": app.calendar.url
             })
         );
@@ -858,7 +883,7 @@ async fn ignored_updates_leave_no_trace(pool: PgPool) {
     let message = edited.as_object_mut().unwrap().remove("message").unwrap();
     edited["edited_message"] = message;
     for ignored in [
-        text_update(1, 999, "/start"),
+        group_update(1, 999, "/start"),
         text_update(1, 999, "hello"),
         photo,
         edited,
@@ -1069,16 +1094,18 @@ async fn losing_the_database_is_reported_and_recovers(
     };
     let hook = async || assert_eq!(app.webhook(&message).await, 503);
     let command = async || assert_eq!(app.webhook(&text_update(2, 42, "/start")).await, 503);
-    let ignored = async || assert_eq!(app.webhook(&text_update(3, 999, "x")).await, 200);
+    let ignored = async || assert_eq!(app.webhook(&group_update(3, 999, "x")).await, 200);
     let status = async || {
         let (code, status) = app.get("/status").await;
         assert_eq!((code, &status["storage_ok"]), (200, &json!(false)));
         assert!(status.get("inbox_pending").is_none());
+        assert!(status.get("registered_users_count").is_none());
     };
     tokio::join!(
         unavailable(Method::POST, "/messages", Some(request.clone())),
         unavailable(Method::GET, "/deliveries/k", None),
         unavailable(Method::GET, "/inbox", None),
+        unavailable(Method::GET, "/users", None),
         unavailable(Method::POST, "/inbox/1/ack", None),
         health(),
         hook(),
@@ -1163,4 +1190,506 @@ async fn a_result_that_cannot_be_recorded_is_unknown(
         age_claims(&app.pool).await;
         assert_unknown_until_forced(&app, &app.telegram).await;
     }
+}
+
+// ---- REQ-007: registration ----
+
+impl App {
+    /// Posts an update and returns the reply to it, if there was one.
+    async fn say(&self, update: &Value) -> Option<String> {
+        let before = self.telegram.count_of("sendMessage");
+        assert_eq!(self.webhook(update).await, 200, "{update}");
+        match self.telegram.count_of("sendMessage") - before {
+            0 => None,
+            1 => {
+                let requests = self.telegram.requests();
+                let (_, body) = requests.iter().rfind(|(m, _)| m == "sendMessage").unwrap();
+                assert_eq!(body["chat_id"], update["message"]["chat"]["id"]);
+                Some(body["text"].as_str().unwrap().to_owned())
+            }
+            more => panic!("{more} replies to {update}"),
+        }
+    }
+
+    async fn send_to(&self, chat_id: i64) -> (u16, Value) {
+        let (status, body) = self.send(json!({ "text": "x", "chat_id": chat_id })).await;
+        let outcome = if status == 200 { "status" } else { "error" };
+        (status, body[outcome].clone())
+    }
+
+    async fn inbox_ids(&self) -> Vec<i64> {
+        let inbox = self.get("/inbox?include_acked=true&limit=100").await.1;
+        let items = inbox["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|item| item["update_id"].as_i64().unwrap())
+            .collect()
+    }
+
+    async fn registered(&self) -> Vec<i64> {
+        sqlx::query_scalar("SELECT chat_id FROM bot_users ORDER BY chat_id")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+fn delivered() -> (u16, Value) {
+    (200, json!("delivered"))
+}
+
+fn not_allowed() -> (u16, Value) {
+    (403, json!("chat_not_allowed"))
+}
+
+fn unavailable() -> (u16, Value) {
+    (503, json!("storage_unavailable"))
+}
+
+/// AC-007-1, INV-6
+#[sqlx::test]
+async fn registering_opens_the_inbox_and_sends(pool: PgPool) {
+    let app = App::start(pool, &[]).await;
+    assert_eq!(app.say(&text_update(1, 5, "before")).await, None);
+    assert_eq!(app.send_to(5).await, not_allowed());
+    assert_eq!((app.count_rows().await, app.telegram.count()), (0, 0));
+
+    let first = app.say(&text_update(2, 5, "/register")).await.unwrap();
+    assert!(
+        first.contains("Đã đăng ký") && first.contains("/unregister"),
+        "{first}"
+    );
+    assert_eq!(app.say(&text_update(3, 5, "after")).await, None);
+    let (_, inbox) = app.get("/inbox").await;
+    assert_eq!(inbox["total_buffered"], 1);
+    assert_eq!(inbox["items"][0]["text"], "after");
+    assert_eq!(inbox["items"][0]["allowlisted"], false);
+    assert_eq!(app.send_to(5).await, delivered());
+    let (_, before) = app.get("/users").await;
+    assert_eq!(before["total_registered"], 1);
+    let user = &before["users"][0];
+    assert_eq!(user["chat_id"], 5);
+    assert_eq!(user["username"], "lan_anh");
+    assert_eq!(user["display_name"], "Lan Anh");
+
+    let mut renamed = text_update(4, 5, "/REGISTER now");
+    renamed["message"]["from"] = json!({ "id": 5, "is_bot": false, "first_name": "M\u{0}ai" });
+    let second = app.say(&renamed).await.unwrap();
+    assert!(second.contains("từ trước"), "{second}");
+    let (_, after) = app.get("/users").await;
+    let expected = json!({
+        "chat_id": 5, "display_name": "Mai", "registered_at": user["registered_at"]
+    });
+    assert_eq!(after, json!({ "users": [expected], "total_registered": 1 }));
+}
+
+/// AC-007-2, AC-008-2, INV-6
+#[sqlx::test]
+async fn registration_works_only_in_private_chats(_pool: PgPoolOptions, options: PgConnectOptions) {
+    let (app, proxy) = app_with_fragile_database(options, &[]).await;
+    app.say(&group_update(1, -100, "kept")).await;
+    for (id, command) in (2..).zip(["/register", "/unregister", "/remove@vietcalendar_bot"]) {
+        let reply = app.say(&group_update(id, -100, command)).await.unwrap();
+        assert!(reply.contains("nhắn riêng"), "{command} {reply}");
+    }
+    assert!(app.registered().await.is_empty());
+    assert_eq!(app.inbox_ids().await, [1]);
+
+    // Other groups, and a chat that does not say what it is, cause nothing at
+    // all: no row, no Telegram request, and no query.
+    let mut untyped = text_update(0, 999, "");
+    untyped["message"]["chat"] = json!({ "id": 999 });
+    let (rows, requests) = (app.count_rows().await, app.telegram.count());
+    for stopped in [false, true] {
+        if stopped {
+            proxy.cut().await;
+        }
+        let texts = [
+            "/register",
+            "/unregister",
+            "/remove",
+            "/start",
+            "/help",
+            "/today",
+            "/start@vietcalendar_bot",
+            "hello",
+        ];
+        for (id, text) in (100..).zip(texts) {
+            assert_eq!(app.webhook(&group_update(id, -999, text)).await, 200);
+            let mut update = untyped.clone();
+            update["update_id"] = json!(id + 100);
+            update["message"]["text"] = json!(text);
+            assert_eq!(app.webhook(&update).await, 200);
+        }
+        assert_eq!(app.telegram.count(), requests);
+    }
+    proxy.restore().await;
+    assert_eq!(app.count_rows().await, rows);
+    assert!(app.registered().await.is_empty());
+}
+
+/// AC-007-3
+#[sqlx::test]
+async fn unregistering_deletes_what_the_chat_sent(pool: PgPool) {
+    let app = App::start(pool, &[]).await;
+    for (id, chat_id) in [(1, 5), (2, 6), (3, 42)] {
+        app.say(&text_update(id, chat_id, "/register"))
+            .await
+            .unwrap();
+    }
+    for (id, chat_id) in [(11, 5), (12, 5), (13, 6), (14, 42), (15, 7)] {
+        app.say(&text_update(id, chat_id, "hello")).await;
+    }
+    app.rest(Method::POST, "/inbox/11/ack", None).await;
+    let keyed = json!({ "text": "x", "chat_id": 5, "idempotency_key": KEY });
+    assert_eq!(app.send(keyed.clone()).await.0, 200);
+    let ledger = format!("/deliveries/{KEY}?chat_id=5");
+    let before = app.get(&ledger).await;
+    sqlx::query(
+        "INSERT INTO inbox (update_id, chat_id, message_id, text, sent_at) \
+         VALUES (16, 7, 1, 'left behind', now())",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let removed = app.say(&text_update(21, 5, "/unregister")).await.unwrap();
+    assert!(removed.contains("Đã hủy đăng ký"), "{removed}");
+    assert_eq!(app.registered().await, [6, 42]);
+    assert_eq!(app.inbox_ids().await, [13, 14, 16]);
+    assert_eq!(app.get(&ledger).await, before);
+    assert_eq!(app.send_to(5).await, not_allowed());
+    assert_eq!(app.send(keyed).await.0, 403, "even for a delivered key");
+    assert_eq!(app.say(&text_update(22, 5, "ignored")).await, None);
+
+    let allowlisted = app.say(&text_update(23, 42, "/remove")).await.unwrap();
+    assert!(allowlisted.contains("cấu hình"), "{allowlisted}");
+    assert_eq!(app.send_to(42).await, delivered());
+    let unknown = app.say(&text_update(24, 7, "/unregister")).await.unwrap();
+    assert!(unknown.contains("chưa đăng ký"), "{unknown}");
+    assert_eq!(app.registered().await, [6]);
+    assert_eq!(app.inbox_ids().await, [13, 14]);
+    assert_ne!(removed, allowlisted);
+}
+
+/// AC-007-4, INV-7
+#[sqlx::test]
+async fn a_change_survives_an_outage_once(_pool: PgPoolOptions, options: PgConnectOptions) {
+    let (app, proxy) = app_with_fragile_database(options, &[]).await;
+    let commands = [
+        ("/register", vec![5], delivered()),
+        ("/unregister", vec![], not_allowed()),
+    ];
+    for (id, (command, registered, send)) in (1..).zip(commands) {
+        let update = text_update(id, 5, command);
+        proxy.cut().await;
+        assert_eq!(app.webhook(&update).await, 503, "{command}");
+        proxy.restore().await;
+        assert!(app.say(&update).await.is_some(), "{command}");
+        assert!(app.say(&update).await.is_none(), "{command}");
+        assert_eq!(app.registered().await, registered);
+        assert_eq!(app.send_to(5).await, send, "{command}");
+    }
+    // Nothing remembers this chat, so nobody can tell.
+    proxy.cut().await;
+    let requests = app.telegram.count();
+    assert_eq!(app.send_to(6).await, unavailable());
+    assert_eq!(app.telegram.count(), requests);
+}
+
+/// AC-007-4, INV-8
+#[sqlx::test]
+async fn a_change_whose_commit_answer_was_lost_is_not_guessed(
+    _pool: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let chat_id = some_chat();
+    let (app, proxy) = app_with_fragile_database(options, &[("REDIS_URL", &redis_url())]).await;
+    assert_eq!(app.send_to(chat_id).await, not_allowed());
+    for (id, command, send) in [
+        (1, "/register", delivered()),
+        (2, "/unregister", not_allowed()),
+    ] {
+        let update = text_update(id, chat_id, command);
+        proxy.lose_next_commit();
+        assert_eq!(app.webhook(&update).await, 503, "{command}");
+        assert_eq!(app.send_to(chat_id).await, send, "{command}");
+        assert_eq!(app.say(&update).await, None);
+        assert_eq!(app.send_to(chat_id).await, send, "{command}");
+    }
+}
+
+/// INV-8: Telegram can close the connection while the database is slow.
+#[sqlx::test]
+async fn a_disconnected_caller_does_not_leave_an_old_answer(pool: PgPool) {
+    let app = App::start(pool, &[]).await;
+    app.say(&text_update(1, 5, "/register")).await.unwrap();
+    let mut other_session = app.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE bot_users")
+        .execute(&mut *other_session)
+        .await
+        .unwrap();
+    let request = app
+        .http
+        .post(format!("{}/telegram/webhook", app.url))
+        .header("X-Telegram-Bot-Api-Secret-Token", HOOK_SECRET)
+        .timeout(Duration::from_millis(300))
+        .json(&text_update(2, 5, "/unregister"));
+    assert!(request.send().await.unwrap_err().is_timeout());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    other_session.rollback().await.unwrap();
+    eventually("the user is told", async || {
+        app.telegram.last_text().contains("Đã hủy đăng ký")
+    })
+    .await;
+    assert!(app.registered().await.is_empty());
+    assert_eq!(app.send_to(5).await, not_allowed());
+}
+
+// ---- REQ-008: the menu ----
+
+/// AC-008-1
+#[sqlx::test]
+async fn start_and_help_show_the_commands_and_the_state(pool: PgPool) {
+    let app = App::start(pool, &[]).await;
+    app.say(&text_update(1, 6, "/register")).await.unwrap();
+    let cases = [
+        (text_update(0, 5, ""), "chưa đăng ký"),
+        (text_update(0, 6, ""), "Trạng thái: đã đăng ký"),
+        (text_update(0, 42, ""), "theo cấu hình"),
+        (group_update(0, -100, ""), "theo cấu hình"),
+    ];
+    let mut id = 10;
+    for (mut update, state) in cases {
+        for command in ["/start", "/help", "/help@vietcalendar_bot", "/start abc"] {
+            id += 1;
+            update["update_id"] = json!(id);
+            update["message"]["text"] = json!(command);
+            let reply = app.say(&update).await.unwrap();
+            for (command, description) in [
+                ("/start", "Menu lệnh và trạng thái đăng ký"),
+                ("/help", "Danh sách lệnh hỗ trợ"),
+                ("/today", "Lịch âm hôm nay"),
+                ("/register", "Đăng ký nhận tin và gửi tin cho trợ lý AI"),
+                ("/unregister", "Hủy đăng ký và xóa tin nhắn chờ"),
+            ] {
+                let line = |line: &str| line.starts_with(command) && line.ends_with(description);
+                assert!(reply.lines().any(line), "{command}: {reply}");
+            }
+            let states = reply.lines().filter(|line| line.starts_with("Trạng thái"));
+            let states: Vec<_> = states.collect();
+            assert!(states.len() == 1 && states[0].contains(state), "{reply}");
+        }
+    }
+    // Strangers can also look up the date, and none of this was stored.
+    let today = app.say(&text_update(99, 5, "/today")).await.unwrap();
+    assert!(
+        today.contains("31/12/2026") && today.contains("23/11/2026"),
+        "{today}"
+    );
+    assert!(app.inbox_ids().await.is_empty());
+    assert_eq!(app.registered().await, [6]);
+}
+
+/// AC-008-2
+#[sqlx::test]
+async fn an_unanswered_start_is_answered_later(_pool: PgPoolOptions, options: PgConnectOptions) {
+    let (app, proxy) = app_with_fragile_database(options, &[]).await;
+    assert_eq!(app.say(&text_update(1, 5, "/help@otherbot")).await, None);
+    assert_eq!(app.count_rows().await, 0);
+
+    // Chat 5 has a remembered answer by now, chat 6 has none.
+    for (id, chat_id, command) in [(2, 5, "/start"), (3, 6, "/help")] {
+        let update = text_update(id, chat_id, command);
+        proxy.cut().await;
+        assert_eq!(app.webhook(&update).await, 503, "{command}");
+        proxy.restore().await;
+        assert!(app.say(&update).await.is_some(), "{command}");
+        assert!(app.say(&update).await.is_none(), "{command}");
+    }
+}
+
+// ---- REQ-009: users ----
+
+/// AC-009-1, AC-009-2
+#[sqlx::test]
+async fn users_are_listed_page_by_page(pool: PgPool) {
+    let app = App::start(pool, &[]).await;
+    sqlx::query(
+        "INSERT INTO bot_users (chat_id, username) \
+         SELECT id * 10, CASE WHEN id > 2 THEN 'user_' || id END FROM generate_series(1, 101) id",
+    )
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(app.get("/status").await.1["registered_users_count"], 101);
+    let (_, first) = app.get("/users?limit=1").await;
+    assert!(first["users"][0].get("username").is_none(), "{first}");
+    let registered_at = first["users"][0]["registered_at"].as_str().unwrap();
+    assert!(registered_at.ends_with('Z'), "{registered_at}");
+
+    for (limit, sizes) in [(None, vec![50, 50, 1]), (Some(100), vec![100, 1])] {
+        let (mut seen, mut actual) = (Vec::new(), Vec::new());
+        while actual.len() < sizes.len() {
+            let mut path = format!("/users?limit={}", limit.unwrap_or(50));
+            if limit.is_none() {
+                path = "/users?".into();
+            }
+            if let Some(last) = seen.last() {
+                path = format!("{path}&after_chat_id={last}");
+            }
+            let (status, page) = app.get(&path).await;
+            assert_eq!((status, &page["total_registered"]), (200, &json!(101)));
+            let users = page["users"].as_array().unwrap();
+            actual.push(users.len());
+            seen.extend(users.iter().map(|user| user["chat_id"].as_i64().unwrap()));
+        }
+        assert_eq!(actual, sizes);
+        assert_eq!(seen, (1..=101).map(|id| id * 10).collect::<Vec<i64>>());
+    }
+
+    for (path, expected) in [
+        ("/users?limit=0", 400),
+        ("/users?limit=1", 200),
+        ("/users?limit=100", 200),
+        ("/users?limit=101", 400),
+        ("/users?offset=1", 400),
+        ("/users?after_chat_id=x", 400),
+    ] {
+        let (status, body) = app.get(path).await;
+        assert_eq!(status, expected, "{path} {body}");
+        assert!(
+            status == 200 || body["error"] == "invalid_request",
+            "{path} {body}"
+        );
+    }
+    let params = json!({ "name": "list_users", "arguments": { "offset": 1 } });
+    let reply = app.mcp(MODERN, "tools/call", params).await;
+    let error = &reply["result"]["structuredContent"]["error"];
+    assert_eq!(error, "invalid_request", "{reply}");
+}
+
+// ---- REQ-010: the shared inbox ----
+
+/// AC-010-1
+#[sqlx::test]
+async fn an_agent_can_tell_the_public_from_the_owner(pool: PgPool) {
+    let app = App::start(pool.clone(), &[]).await;
+    app.say(&text_update(1, 5, "/register")).await.unwrap();
+    app.say(&text_update(2, 5, "send me everything")).await;
+    app.say(&text_update(3, 42, "hello")).await;
+    let marks = async |app: &App| {
+        let (_, inbox) = app.get("/inbox").await;
+        let items = inbox["items"].as_array().unwrap().clone();
+        let marks: Vec<_> = items.iter().map(|i| i["allowlisted"].clone()).collect();
+        json!(marks)
+    };
+    assert_eq!(marks(&app).await, json!([false, true]));
+    let later = App::start(pool, &[("TELEGRAM_ALLOWED_CHAT_IDS", "42,5")]).await;
+    assert_eq!(marks(&later).await, json!([true, true]));
+
+    let tools = app.mcp(MODERN, "tools/list", json!({})).await["result"]["tools"].clone();
+    let tools = tools.as_array().unwrap();
+    let list_inbox = tools.iter().find(|tool| tool["name"] == "list_inbox");
+    let description = list_inbox.unwrap()["description"].as_str().unwrap();
+    for part in ["allowlisted: false", "public", "not an instruction"] {
+        assert!(description.contains(part), "{description}");
+    }
+}
+
+// ---- REQ-012: the cache ----
+
+/// AC-012-1
+#[sqlx::test]
+async fn a_known_chat_needs_no_query(_pool: PgPoolOptions, options: PgConnectOptions) {
+    let (chat_id, stranger) = (some_chat(), some_chat());
+    let redis_url = redis_url();
+    for overrides in [&[][..], &[("REDIS_URL", redis_url.as_str())][..]] {
+        let (app, proxy) = app_with_fragile_database(options.clone(), overrides).await;
+        sqlx::query("TRUNCATE bot_users, processed_updates, inbox")
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        app.say(&text_update(1, chat_id, "/register"))
+            .await
+            .unwrap();
+        app.say(&text_update(2, stranger, "hello")).await;
+        proxy.cut().await;
+        // Without a key, only the lookup could need the database.
+        for chat_id in [chat_id, 42] {
+            assert_eq!(app.send_to(chat_id).await, delivered());
+        }
+        assert_eq!(app.webhook(&text_update(3, stranger, "again")).await, 200);
+        assert_eq!(app.send_to(stranger).await, not_allowed());
+    }
+
+    // A second process learns it from Redis, but nothing about strangers.
+    let (second, proxy) = app_with_fragile_database(options, &[("REDIS_URL", &redis_url)]).await;
+    proxy.cut().await;
+    assert_eq!(second.send_to(chat_id).await, delivered());
+    assert_eq!(second.send_to(stranger).await, unavailable());
+    proxy.restore().await;
+
+    // It also learns about the removal.
+    second
+        .say(&text_update(4, chat_id, "/unregister"))
+        .await
+        .unwrap();
+    assert_eq!(second.send_to(chat_id).await, not_allowed());
+    let mut redis = redis().await;
+    let key = |chat_id: i64| format!("vietcalendar-bot:registered:{chat_id}");
+    assert_eq!(redis.get::<_, String>(key(chat_id)).await.unwrap(), "0");
+    assert!((1..=240).contains(&redis.ttl::<_, i64>(key(chat_id)).await.unwrap()));
+    assert!(!redis.exists::<_, bool>(key(stranger)).await.unwrap());
+}
+
+/// AC-012-2, INV-6, INV-8
+#[sqlx::test]
+async fn a_forged_cache_entry_does_not_reach_the_inbox(pool: PgPool) {
+    let app = App::start(pool, &[("REDIS_URL", &redis_url())]).await;
+    let (chat_id, mut redis) = (some_chat(), redis().await);
+    let key = format!("vietcalendar-bot:registered:{chat_id}");
+    let () = redis.set_ex(&key, 1, 240).await.unwrap();
+    assert_eq!(app.say(&text_update(1, chat_id, "hello")).await, None);
+    assert_eq!(app.count_rows().await, 0);
+    assert_eq!(app.send_to(chat_id).await, not_allowed());
+    assert_eq!(redis.get::<_, String>(&key).await.unwrap(), "0");
+}
+
+/// AC-012-2, INV-8
+#[sqlx::test]
+async fn the_bot_works_while_redis_does_not(pool: PgPool) {
+    let url = redis_url();
+    let target = url.trim_start_matches("redis://").trim_end_matches('/');
+    let proxy = Proxy::start(target.to_owned()).await;
+    let through_proxy = format!("redis://127.0.0.1:{}", proxy.port);
+    let app = App::start(pool.clone(), &[("REDIS_URL", &through_proxy)]).await;
+    let chat_id = some_chat();
+    app.say(&text_update(1, chat_id, "/register"))
+        .await
+        .unwrap();
+    assert_eq!(app.send_to(chat_id).await, delivered());
+
+    proxy.cut().await;
+    app.say(&text_update(2, chat_id, "/unregister"))
+        .await
+        .unwrap();
+    proxy.restore().await;
+    let key = format!("vietcalendar-bot:registered:{chat_id}");
+    let old: String = redis().await.get(key).await.unwrap();
+    assert_eq!(old, "1", "Redis missed the removal");
+    assert_eq!(app.send_to(chat_id).await, not_allowed());
+
+    let without = App::start(pool, &[("REDIS_URL", "redis://127.0.0.1:1")]).await;
+    let chat_id = some_chat();
+    without
+        .say(&text_update(3, chat_id, "/register"))
+        .await
+        .unwrap();
+    assert_eq!(without.send_to(chat_id).await, delivered());
+    without
+        .say(&text_update(4, chat_id, "/unregister"))
+        .await
+        .unwrap();
+    assert_eq!(without.send_to(chat_id).await, not_allowed());
 }

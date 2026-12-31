@@ -10,7 +10,7 @@ use common::{AUTH, LEGACY, MODERN, MockTelegram, Reply, eventually, mcp_body, te
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Semaphore;
 
@@ -211,6 +211,10 @@ async fn serve_names_the_missing_setting() {
             ],
             "TELEGRAM_BOT_TOKEN",
         ),
+        (
+            vec![auth, database, ("REDIS_URL", "http://hidden-password")],
+            "REDIS_URL",
+        ),
     ] {
         for arguments in [&[][..], &["serve"][..]] {
             let printed = failure(arguments, &environment).await;
@@ -274,7 +278,6 @@ async fn telegram_commands_ignore_dry_run() {
     });
     for (arguments, method, body) in [
         (&["check"][..], "getMe", json!({})),
-        (&["webhook", "set", hook][..], "setWebhook", set_body),
         (&["webhook", "info"][..], "getWebhookInfo", json!({})),
         (&["webhook", "delete"][..], "deleteWebhook", json!({})),
     ] {
@@ -294,11 +297,124 @@ async fn telegram_commands_ignore_dry_run() {
         );
     }
 
+    // AC-008-3: `webhook set` also updates the menu.
+    let before = telegram.count();
+    let output = run(&["webhook", "set", hook], &environment).await;
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(printed.contains("message_id") && !printed.contains("hidden"));
+    let requests = telegram.requests().split_off(before);
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0], ("setWebhook".to_owned(), set_body));
+    assert_menu(&requests[1]);
+
     let unauthorized = json!({ "ok": false, "description": "Unauthorized" });
     telegram.reply_with(Reply::Answer(401, unauthorized));
     let printed = failure(&["check"], &environment).await;
     assert!(printed.contains("Unauthorized"), "{printed}");
     assert!(!printed.contains("hidden"), "{printed}");
+}
+
+/// The complete request, as the menu must look in Telegram.
+fn assert_menu((method, body): &(String, Value)) {
+    assert_eq!(method, "setMyCommands");
+    let commands = body["commands"].as_array().unwrap();
+    let names: Vec<_> = commands.iter().map(|command| &command["command"]).collect();
+    assert_eq!(names, ["start", "help", "today", "register", "unregister"]);
+    for command in commands {
+        assert!(!command["description"].as_str().unwrap().is_empty());
+    }
+}
+
+/// AC-008-4
+#[tokio::test]
+async fn webhook_set_survives_a_failed_menu_update() {
+    let telegram = MockTelegram::start().await;
+    let environment = [
+        ("TELEGRAM_API_URL", telegram.url.as_str()),
+        ("TELEGRAM_BOT_TOKEN", "1:hidden-token"),
+        ("TELEGRAM_WEBHOOK_SECRET", "ok"),
+    ];
+    let arguments = ["webhook", "set", "https://bot.example.com/telegram/webhook"];
+    // The second waits the full 10 seconds.
+    for reply in [
+        Reply::Answer(500, json!({ "ok": false })),
+        Reply::AcceptAfter(Arc::new(Semaphore::new(0))),
+    ] {
+        telegram.reply_to_menu_with(reply);
+        let output = run(&arguments, &environment).await;
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("message_id"));
+        let warnings = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(warnings.matches("WARN").count(), 1, "{warnings}");
+        assert!(warnings.contains("menu"), "{warnings}");
+        assert!(!warnings.contains("hidden"), "{warnings}");
+    }
+
+    let before = telegram.count_of("setMyCommands");
+    telegram.reply_with(Reply::Answer(500, json!({ "ok": false })));
+    failure(&arguments, &environment).await;
+    assert_eq!(telegram.count_of("setMyCommands"), before);
+}
+
+/// AC-008-3, AC-008-4, INV-4
+#[sqlx::test]
+async fn serve_updates_the_menu_without_waiting_for_it(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let database = options.to_url_lossy().to_string();
+    let accept = Reply::Accept;
+    let fail = Reply::Answer(500, json!({ "ok": false }));
+    let silent = Reply::AcceptAfter(Arc::new(Semaphore::new(0)));
+    for (reply, dry_run, requests, warnings) in [
+        (accept.clone(), "false", 1, 0),
+        (fail, "false", 1, 1),
+        (silent, "false", 1, 0),
+        (accept, "true", 0, 0),
+    ] {
+        let telegram = MockTelegram::start().await;
+        telegram.reply_to_menu_with(reply);
+        let port = free_port().to_string();
+        let mut child = bot(
+            &["serve"],
+            &[
+                ("DATABASE_URL", &database),
+                ("MCP_AUTH_TOKEN", AUTH),
+                ("PORT", &port),
+                ("DRY_RUN", dry_run),
+                ("TELEGRAM_API_URL", &telegram.url),
+                ("TELEGRAM_BOT_TOKEN", "1:hidden-token"),
+            ],
+        )
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        let mut log = child.stderr.take().unwrap();
+        eventually("the server is healthy", async || {
+            let health = reqwest::get(format!("http://127.0.0.1:{port}/health")).await;
+            health.is_ok_and(|response| response.status() == 200)
+        })
+        .await;
+        eventually("the menu is updated", async || telegram.count() == requests).await;
+        // Time for a second request, or for the warning.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(telegram.count(), requests);
+        telegram.requests().iter().for_each(assert_menu);
+
+        let pid = child.id().unwrap().to_string();
+        let kill = Command::new("sh")
+            .args(["-c", &format!("kill {pid}")])
+            .status();
+        assert!(kill.await.unwrap().success());
+        let ended = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        assert!(ended.expect("exits without waiting").unwrap().success());
+        let mut printed = String::new();
+        log.read_to_string(&mut printed).await.unwrap();
+        assert_eq!(printed.matches("WARN").count(), warnings, "{printed}");
+        assert_eq!(printed.contains("menu"), warnings == 1, "{printed}");
+        assert!(!printed.contains("hidden"), "{printed}");
+    }
 }
 
 /// AC-002-4
@@ -335,12 +451,18 @@ async fn stdio_returns_the_same_bodies_as_rest(_: PgPoolOptions, options: PgConn
     let telegram = MockTelegram::start().await;
     let database = options.to_url_lossy().to_string();
     let server = Server::start(free_port(), &database, &telegram.url).await;
-    for (update_id, text) in [(1, "hello"), (2, "again")] {
+    let updates = [
+        (1, 42, "hello"),
+        (2, 42, "again"),
+        (3, 5, "/register"),
+        (4, 6, "/register"),
+    ];
+    for (update_id, chat_id, text) in updates {
         let hook = server
             .http
             .post(format!("{}/telegram/webhook", server.url))
             .header("X-Telegram-Bot-Api-Secret-Token", common::HOOK_SECRET)
-            .json(&text_update(update_id, 42, text));
+            .json(&text_update(update_id, chat_id, text));
         assert_eq!(hook.send().await.unwrap().status(), 200);
     }
     let odd_key = "a/b c?d=%2F#ệ";
@@ -352,7 +474,7 @@ async fn stdio_returns_the_same_bodies_as_rest(_: PgPoolOptions, options: PgConn
         let reply = client.request("tools/list", json!({})).await;
         assert_eq!(
             reply["result"]["tools"].as_array().unwrap().len(),
-            5,
+            6,
             "{reply}"
         );
 
@@ -371,6 +493,14 @@ async fn stdio_returns_the_same_bodies_as_rest(_: PgPoolOptions, options: PgConn
             ack,
             (false, json!({ "update_id": 1, "acknowledged": true }))
         );
+
+        let filter = json!({ "limit": 1, "after_chat_id": 5 });
+        let users = client.call("list_users", filter).await;
+        assert_eq!(
+            users,
+            (false, server.get("/users?limit=1&after_chat_id=5").await)
+        );
+        assert_eq!(users.1["users"][0]["chat_id"], 6);
 
         let (failed, delivery) = client
             .call(
@@ -404,7 +534,8 @@ async fn stdio_returns_the_same_bodies_as_rest(_: PgPoolOptions, options: PgConn
             assert_eq!(client.call("send_message", arguments).await, (true, rest));
         }
     }
-    assert_eq!(telegram.count(), 1);
+    // Two answers to `/register`, and one message.
+    assert_eq!(telegram.count_of("sendMessage"), 3);
 }
 
 /// AC-001-1
@@ -433,8 +564,8 @@ async fn stdio_survives_a_missing_service_and_a_wrong_token(
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}");
     let mut client = StdioClient::start(MODERN, &url, AUTH).await;
-    for _ in 0..2 {
-        let (failed, error) = client.call("get_bot_status", json!({})).await;
+    for tool in ["get_bot_status", "list_users"] {
+        let (failed, error) = client.call(tool, json!({})).await;
         assert_eq!(
             (failed, &error["error"]),
             (true, &json!("service_unavailable"))
@@ -476,7 +607,10 @@ async fn a_killed_server_leaves_an_unknown_send(_: PgPoolOptions, options: PgCon
     telegram.reply_with(Reply::AcceptAfter(Arc::new(Semaphore::new(0))));
     let request = json!({ "text": "x", "idempotency_key": KEY });
     let sending = tokio::spawn(server.send(request.clone()));
-    eventually("Telegram has the request", async || telegram.count() == 2).await;
+    eventually("Telegram has the request", async || {
+        telegram.count_of("sendMessage") == 2
+    })
+    .await;
     server.signal("KILL").await;
     server.child.wait().await.unwrap();
     assert!(sending.await.unwrap().is_err());
@@ -497,11 +631,11 @@ async fn a_killed_server_leaves_an_unknown_send(_: PgPoolOptions, options: PgCon
         .unwrap();
     assert_eq!(server.get(&path).await, json!({ "status": "unknown" }));
     assert_eq!(server.send(request.clone()).await.unwrap().status(), 409);
-    assert_eq!(telegram.count(), 2);
+    assert_eq!(telegram.count_of("sendMessage"), 2);
     let mut forced = request;
     forced["force"] = json!(true);
     assert_eq!(server.send(forced).await.unwrap().status(), 200);
-    assert_eq!(telegram.count(), 3);
+    assert_eq!(telegram.count_of("sendMessage"), 3);
 }
 
 #[sqlx::test(migrations = false)]
@@ -512,7 +646,10 @@ async fn sigterm_finishes_the_send_in_progress(_: PgPoolOptions, options: PgConn
     let gate = Arc::new(Semaphore::new(0));
     telegram.reply_with(Reply::AcceptAfter(gate.clone()));
     let sending = tokio::spawn(server.send(json!({ "text": "x", "idempotency_key": KEY })));
-    eventually("Telegram has the request", async || telegram.count() == 1).await;
+    eventually("Telegram has the request", async || {
+        telegram.count_of("sendMessage") == 1
+    })
+    .await;
 
     server.signal("TERM").await;
     eventually("new connections are refused", async || {
@@ -541,7 +678,10 @@ async fn sigterm_waits_for_a_send_whose_caller_left(_: PgPoolOptions, options: P
     let gate = Arc::new(Semaphore::new(0));
     telegram.reply_with(Reply::AcceptAfter(gate.clone()));
     let sending = tokio::spawn(server.send(json!({ "text": "x", "idempotency_key": KEY })));
-    eventually("Telegram has the request", async || telegram.count() == 1).await;
+    eventually("Telegram has the request", async || {
+        telegram.count_of("sendMessage") == 1
+    })
+    .await;
     sending.abort();
     // Long enough for the server to notice, or the open connection keeps it running.
     tokio::time::sleep(Duration::from_millis(300)).await;

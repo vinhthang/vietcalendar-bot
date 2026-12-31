@@ -62,6 +62,8 @@ pub struct MockTelegram {
     pub url: String,
     requests: Mutex<Vec<(String, Value)>>,
     reply: Mutex<Reply>,
+    /// `serve` updates the menu on its own schedule, so it has its own answer.
+    menu_reply: Mutex<Reply>,
     next_message_id: AtomicI64,
 }
 
@@ -72,6 +74,7 @@ impl MockTelegram {
             url: format!("http://{}", listener.local_addr().unwrap()),
             requests: Mutex::default(),
             reply: Mutex::new(Reply::Accept),
+            menu_reply: Mutex::new(Reply::Accept),
             next_message_id: AtomicI64::new(100),
         });
         let state = mock.clone();
@@ -86,7 +89,10 @@ impl MockTelegram {
     async fn answer(&self, path: &str, body: &str) -> Response {
         let method = path.rsplit('/').next().unwrap().to_owned();
         let body = serde_json::from_str(body).unwrap_or(Value::Null);
-        let reply = self.reply.lock().unwrap().clone();
+        let reply = match method.as_str() {
+            "setMyCommands" => self.menu_reply.lock().unwrap().clone(),
+            _ => self.reply.lock().unwrap().clone(),
+        };
         self.requests.lock().unwrap().push((method, body));
         let answer = match reply {
             Reply::Accept => None,
@@ -112,8 +118,17 @@ impl MockTelegram {
         *self.reply.lock().unwrap() = reply;
     }
 
+    pub fn reply_to_menu_with(&self, reply: Reply) {
+        *self.menu_reply.lock().unwrap() = reply;
+    }
+
     pub fn count(&self) -> usize {
         self.requests.lock().unwrap().len()
+    }
+
+    pub fn count_of(&self, method: &str) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|(name, _)| name == method).count()
     }
 
     pub fn requests(&self) -> Vec<(String, Value)> {
@@ -405,8 +420,32 @@ pub fn text_update(update_id: i64, chat_id: i64, text: &str) -> Value {
             "message_id": update_id + 1000,
             "date": 1_798_700_000 + update_id,
             "chat": { "id": chat_id, "type": "private" },
-            "from": { "id": 7, "is_bot": false, "first_name": "Lan", "last_name": "Anh" },
+            "from": {
+                "id": 7, "is_bot": false, "first_name": "Lan", "last_name": "Anh",
+                "username": "lan_anh"
+            },
             "text": text
         }
     })
+}
+
+pub fn group_update(update_id: i64, chat_id: i64, text: &str) -> Value {
+    let mut update = text_update(update_id, chat_id, text);
+    update["message"]["chat"]["type"] = json!("supergroup");
+    update
+}
+
+/// Test runs share one Redis, so chats that end up there must differ.
+pub fn some_chat() -> i64 {
+    i64::from(uuid::Uuid::new_v4().as_fields().0) + 1000
+}
+
+/// A disposable server.
+pub fn redis_url() -> String {
+    std::env::var("REDIS_URL").expect("REDIS_URL names a disposable Redis")
+}
+
+pub async fn redis() -> redis::aio::MultiplexedConnection {
+    let client = redis::Client::open(redis_url()).unwrap();
+    client.get_multiplexed_async_connection().await.unwrap()
 }

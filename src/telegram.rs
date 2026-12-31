@@ -150,6 +150,13 @@ impl Telegram {
         self.administer("setMyCommands", body).await
     }
 
+    /// Like `set_my_commands`, but a failure is only logged.
+    pub async fn update_menu(&self) {
+        if let Err(error) = self.set_my_commands().await {
+            tracing::warn!(error, "could not update the command menu in Telegram");
+        }
+    }
+
     async fn administer(&self, method: &str, body: Value) -> Result<Value, String> {
         self.call(method, body)
             .await

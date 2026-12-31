@@ -69,7 +69,7 @@ pub enum MessageFormat {
 pub struct SendMessageRequest {
     /// Message body.
     pub text: String,
-    /// Target chat. Defaults to the configured chat; it must be allowlisted.
+    /// Target chat. Defaults to the configured chat; it must be allowlisted or registered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<i64>,
     /// How `text` is interpreted. Defaults to `plain`.
@@ -121,6 +121,19 @@ pub struct ListInboxRequest {
     pub limit: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[schemars(crate = "rmcp::schemars")]
+#[into_params(parameter_in = Query)]
+pub struct ListUsersRequest {
+    /// Number of users to return, 1 to 100. Defaults to 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    /// For the next page, the last `chat_id` of the previous one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_chat_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(crate = "rmcp::schemars")]
@@ -143,6 +156,9 @@ pub struct BotStatus {
     /// Unacknowledged inbox messages. Absent while storage is unavailable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inbox_pending: Option<i64>,
+    /// Chats that used `/register`. Absent while storage is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registered_users_count: Option<i64>,
     pub vietcalendar_url: String,
 }
 
@@ -254,13 +270,14 @@ pub fn check_key(key: &str) -> Result<(), AppError> {
     )))
 }
 
-/// One of the five operations with its decoded arguments.
+/// One of the six operations with its decoded arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCall {
     GetBotStatus,
     SendMessage(SendMessageRequest),
     GetDeliveryStatus(DeliveryStatusRequest),
     ListInbox(ListInboxRequest),
+    ListUsers(ListUsersRequest),
     AckInbox(AckInboxRequest),
 }
 
@@ -277,6 +294,7 @@ impl ToolCall {
             "send_message" => decode(arguments).map(Self::SendMessage),
             "get_delivery_status" => decode(arguments).map(Self::GetDeliveryStatus),
             "list_inbox" => decode(arguments).map(Self::ListInbox),
+            "list_users" => decode(arguments).map(Self::ListUsers),
             "ack_inbox" => decode(arguments).map(Self::AckInbox),
             _ => return Err(ToolCallError::UnknownTool),
         }
@@ -346,6 +364,13 @@ mod tests {
             Ok(ToolCall::ListInbox(ListInboxRequest {
                 include_acked: None,
                 limit: Some(5)
+            }))
+        );
+        assert_eq!(
+            ToolCall::parse("list_users", json!({ "after_chat_id": 7 })),
+            Ok(ToolCall::ListUsers(ListUsersRequest {
+                limit: None,
+                after_chat_id: Some(7)
             }))
         );
         assert_eq!(

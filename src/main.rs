@@ -103,6 +103,10 @@ async fn serve(env: &Env) -> Result<(), Failure> {
         "listening"
     );
 
+    // Not awaited: the bot works without the menu, also while Telegram does not.
+    let menu = service.clone();
+    tokio::spawn(async move { menu.update_menu().await });
+
     let (stopping, stopped) = oneshot::channel();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         tokio::select! {
@@ -114,7 +118,7 @@ async fn serve(env: &Env) -> Result<(), Failure> {
     });
     let finished = async {
         server.await?;
-        service.finish_sends().await;
+        service.finish_work().await;
         std::io::Result::Ok(())
     };
     let limit = async {
@@ -143,15 +147,18 @@ async fn check(env: &Env) -> Result<(), Failure> {
 
 async fn webhook(env: &Env, action: Webhook) -> Result<(), Failure> {
     let telegram = telegram(env)?;
-    print_result(match action {
+    match action {
         Webhook::Set { url } => {
-            telegram
+            let result = telegram
                 .set_webhook(&webhook_url(&url)?, &webhook_secret(env)?)
-                .await?
+                .await?;
+            print_result(result)?;
+            telegram.update_menu().await;
+            Ok(())
         }
-        Webhook::Info => telegram.get_webhook_info().await?,
-        Webhook::Delete => telegram.delete_webhook().await?,
-    })
+        Webhook::Info => print_result(telegram.get_webhook_info().await?),
+        Webhook::Delete => print_result(telegram.delete_webhook().await?),
+    }
 }
 
 async fn migrate(env: &Env, action: Migrate) -> Result<(), Failure> {
