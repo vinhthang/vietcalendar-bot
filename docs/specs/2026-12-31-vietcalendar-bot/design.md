@@ -6,14 +6,13 @@ Sources: [spec.md](./spec.md), [decisions.md](./decisions.md)
 
 | Requirement / AC | Path and symbol | Responsibility / change |
 | --- | --- | --- |
-| REQ-001 / AC-001-2, REQ-002 / AC-002-1, AC-002-2, REQ-005 / AC-005-1, REQ-006 / AC-006-2 | `Cargo.toml`, `Cargo.lock`, `.env.example`, `src/lib.rs`, `src/config.rs`, `src/models.rs`, `src/error.rs`, `tests/dependency_policy.rs` | Declare all dependencies once (`axum`, `tokio`, `rmcp`, `sqlx`, `reqwest`, `serde`, `serde_json`, `time`, `clap`, `utoipa`, `utoipa-swagger-ui`, `subtle`, `uuid`, `tracing`, `tracing-subscriber`). `time` replaces `chrono`, which is unmaintained (`RUSTSEC-2026-0543`). Resolve and validate configuration, define shared types including `LunarDate`, and map `AppError` to one JSON error body. |
+| REQ-001 / AC-001-2, REQ-002 / AC-002-1, AC-002-2, REQ-005 / AC-005-1, AC-005-2, REQ-006 / AC-006-2 | `Cargo.toml`, `Cargo.lock`, `.env.example`, `src/lib.rs`, `src/config.rs`, `src/models.rs`, `src/error.rs`, `tests/dependency_policy.rs` | Declare all dependencies once (`axum`, `tokio`, `rmcp`, `sqlx`, `reqwest`, `serde`, `serde_json`, `time`, `clap`, `utoipa`, `utoipa-swagger-ui`, `subtle`, `uuid`, `tracing`, `tracing-subscriber`). `time` replaces `chrono`, which is unmaintained (`RUSTSEC-2026-0543`). Resolve and validate configuration, define shared types including `LunarDate`, and map `AppError` to one JSON error body. |
 | REQ-003 / AC-003-1..AC-003-5, REQ-004 / AC-004-3, REQ-006 / AC-006-1 | `src/formatter.rs`, `src/store.rs`, `migrations/0001_init.sql` | Render and measure messages. Own every SQL statement: delivery claims, processed updates, and the inbox. |
 | REQ-002 / AC-002-3, REQ-003 / AC-003-3, AC-003-4, REQ-004 / AC-004-1, AC-004-4 | `src/telegram.rs`, `src/vietcalendar.rs`, `docs/botfather_setup.md` | Call the Telegram Bot API and classify each result as accepted, rejected, unreachable, or unconfirmed. Call `get_today_lunar` and decode its nested JSON. Document bot registration. |
 | REQ-001 / AC-001-1..AC-001-3, REQ-003 / AC-003-1..AC-003-5, REQ-004 / AC-004-1..AC-004-4, REQ-006 / AC-006-3 | `src/service.rs`, `src/mcp.rs`, `src/handlers.rs`, `tests/common/mod.rs`, `tests/integration_test.rs` | `service.rs` implements the five operations once. `mcp.rs` exposes them as `rmcp` tools, and `handlers.rs` as REST routes plus the webhook, `/health`, and OpenAPI. |
 | REQ-001 / AC-001-2, AC-001-4, REQ-002 / AC-002-2..AC-002-4, REQ-006 / AC-006-2 | `src/main.rs`, `src/remote.rs`, `tests/cli_test.rs` | Subcommands `serve` (default), `mcp`, `check`, and `webhook set\|info\|delete`. `remote.rs` is the REST client used by `mcp`. |
 | REQ-005 / AC-005-1, REQ-006 / AC-006-1 | `Dockerfile`, `.dockerignore`, `docs/deployment.md`, `README.md` | Non-root `linux/arm64` image, cluster setup steps for the owner including the `arm64` node selector, and the example agent workflow. |
 | REQ-006 / AC-006-1 | `.github/workflows/ci.yml` | On an `arm64` runner, lint and test every push to `main`, version tag, and pull request. Except for pull requests, publish the image to `ghcr.io` and check its architecture and user. |
-| REQ-005 / AC-005-2 | `src/agent_connector.rs` (new) | `BLOCKED` pending `REQ-005 [PROVISIONAL]`; not created until the owner selects a vendor. |
 
 `service.rs`, `store.rs`, `formatter.rs`, and `models.rs` do not import `mcp.rs`, `handlers.rs`, or `main.rs`.
 
@@ -150,5 +149,4 @@ The inbox transaction takes a PostgreSQL advisory lock, because two concurrent i
 
 ## Dependencies and unresolved design work
 
-- `REQ-005 [PROVISIONAL]` (`AC-005-2`): The outbound agent notification protocol stays undesigned until the owner chooses among `Muse AI`, `Claude Duet`, and `Gemini Agent`. It does not block the other requirements.
-- Before activation, the owner provides the database and role, the Secret keys, and the public route, then enables the service in the `fleet` chart, as described in `docs/deployment.md`.
+None. Cluster prerequisites (database, role, Secret keys, public route, and enabling the service in the `fleet` chart) were completed on 2026-12-31 per `docs/deployment.md`.

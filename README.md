@@ -3,8 +3,8 @@
 Agent-agnostic **Telegram Model Context Protocol (MCP) & OpenAPI REST Bridge** built in Rust (`Axum` + `Tokio`), designed to pair with **VietCalendar** on `vinhthang.dev`.
 
 > [!NOTE]
-> **Current Lifecycle State: `In-Progress`**
-> The [specification](docs/specs/2026-12-31-vietcalendar-bot/spec.md) was approved on 2026-12-31. The service is implemented, tested, and passed a [live test](docs/live-test-report.md) with real Telegram messages. It is not deployed yet.
+> **Current Lifecycle State: `Verified`**
+> The baseline [specification](docs/specs/2026-12-31-vietcalendar-bot/spec.md) is implemented, verified, and running on the `arm10` Kubernetes cluster (`https://bot.vinhthang.dev`). A follow-up delta specification for self-service user registration and the command menu is in `In-Progress` at [`docs/specs/2026-12-31-user-registration-and-menu/spec.md`](docs/specs/2026-12-31-user-registration-and-menu/spec.md).
 >
 > [![CI](https://github.com/vinhthang/vietcalendar-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/vinhthang/vietcalendar-bot/actions/workflows/ci.yml)
 
@@ -79,5 +79,6 @@ GitHub Actions runs the same checks on `arm64`, then publishes the image from `m
 ## Specifications & Governance
 
 - Feature Catalog: [`docs/specs/INDEX.md`](docs/specs/INDEX.md)
-- Active Package: [`docs/specs/2026-12-31-vietcalendar-bot/spec.md`](docs/specs/2026-12-31-vietcalendar-bot/spec.md)
+- Verified Baseline Package: [`docs/specs/2026-12-31-vietcalendar-bot/spec.md`](docs/specs/2026-12-31-vietcalendar-bot/spec.md)
+- Active Delta Package: [`docs/specs/2026-12-31-user-registration-and-menu/spec.md`](docs/specs/2026-12-31-user-registration-and-menu/spec.md)
 - Repository Guidelines: [`GEMINI.md`](GEMINI.md)

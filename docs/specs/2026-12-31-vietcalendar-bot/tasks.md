@@ -7,7 +7,7 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 ## Task 1: Core models
 
 - [x] Complete the work and its applicable checks.
-- Covers: REQ-001 / AC-001-2, REQ-002 / AC-002-1, AC-002-2, REQ-005 / AC-005-1, REQ-006 / AC-006-2
+- Covers: REQ-001 / AC-001-2, REQ-002 / AC-002-1, AC-002-2, REQ-005 / AC-005-1, AC-005-2, REQ-006 / AC-006-2
 - Files: `Cargo.toml`, `Cargo.lock`, `.env.example`, `src/lib.rs`, `src/config.rs`, `src/models.rs`, `src/error.rs`, `tests/dependency_policy.rs`
 - Dependencies: None
 - Blocked by: None
@@ -43,16 +43,6 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 - Blocked by: None
 - Work: Write failing integration tests first for MCP and REST parity in both protocol eras, authentication, `Host`, and `Origin` rejection, concurrent sends with one key (`INV-1`), unconfirmed and rejected sends (`INV-2`), webhook commands, duplicates, and inbox flow (`INV-3`), zero Telegram requests in `dry_run` and allowlist enforcement (`INV-4`), and loss and return of the database. Then implement the operations, tools, and routes.
 - Completion evidence: RED: all 26 integration tests failed against an empty router. GREEN: [Run 1](./verification.md#run-1--2026-12-31).
-
-## Task 5: Agent hook
-
-- [ ] Complete the work and its applicable checks.
-- Covers: REQ-005 / AC-005-2
-- Files: `src/agent_connector.rs` (new)
-- Dependencies: Task 4
-- Blocked by: REQ-005 [PROVISIONAL] (pending owner selection among Muse AI, Claude Duet, and Gemini Agent)
-- Work: Blocked until the owner resolves `REQ-005 [PROVISIONAL]` by selecting the target AI agent platform and confirming whether an outbound connector is needed beyond inbound MCP and REST.
-- Completion evidence: Not executed.
 
 ## Task 6: Command line and stdio
 
@@ -126,7 +116,7 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 | REQ-004 | AC-004-3 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-004-3](./verification.md#ac-004-3-req-004) | PASS — inbox order, limit, and eviction mapped |
 | REQ-004 | AC-004-4 | [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes) | [AC-004-4](./verification.md#ac-004-4-req-004) | PASS — lookup and reply failures mapped |
 | REQ-005 | AC-005-1 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 1](#task-1-core-models), [Task 7](#task-7-container-and-deployment-guide) | [AC-005-1](./verification.md#ac-005-1-req-005) | PASS — dependency allowlist and README example mapped |
-| REQ-005 | AC-005-2 | [Rationale](./decisions.md#architectural-rationale) | [Unresolved](./design.md#dependencies-and-unresolved-design-work) | [Task 5](#task-5-agent-hook) | [AC-005-2](./verification.md#ac-005-2-req-005) | BLOCKED — pending owner selection among Muse AI, Claude Duet, and Gemini Agent |
+| REQ-005 | AC-005-2 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 1](#task-1-core-models) | [AC-005-2](./verification.md#ac-005-2-req-005) | PASS — unallowlisted and vendor-SDK rejection mapped |
 | REQ-006 | AC-006-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 7](#task-7-container-and-deployment-guide), [Task 9](#task-9-github-actions), [Task 10](#task-10-fleet-chart-entry) | [AC-006-1](./verification.md#ac-006-1-req-006) | PASS — image, migrations, and persistence mapped |
 | REQ-006 | AC-006-2 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 1](#task-1-core-models), [Task 6](#task-6-command-line-and-stdio), [Task 8](#task-8-code-review-fixes) | [AC-006-2](./verification.md#ac-006-2-req-006) | PASS — startup failure without leaking the URL mapped |
 | REQ-006 | AC-006-3 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-006-3](./verification.md#ac-006-3-req-006) | PASS — database loss and recovery mapped |

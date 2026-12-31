@@ -112,13 +112,13 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 - Method: `tests/dependency_policy.rs` compares the direct dependencies from `cargo metadata` with an explicit allowlist. Manual inspection of the `README.md` example workflow.
 - Expected outcome: No dependency outside the list and no AI vendor SDK in it; the README workflow uses only documented operations.
-- Execution: [Run 1](#run-1--2026-12-31)
+- Execution: [Run 1](#run-1--2026-12-31), [Run 3](#run-3--2026-12-31), [Run 5](#run-5--2026-12-31)
 
 ### AC-005-2 (REQ-005)
 
-- Method: Blocked pending REQ-005 [PROVISIONAL] resolution.
-- Expected outcome: Deferred until owner selects `Muse AI`, `Claude Duet`, or `Gemini Agent` and defines any required outbound connector contract.
-- Execution: Blocked pending REQ-005 [PROVISIONAL] resolution.
+- Method: `tests/dependency_policy.rs` asserts exact equality between `Cargo.toml` direct dependencies and `ALLOWED` and asserts zero substring matches against `VENDOR_NAMES` (verified in Task 1 by removing an allowlist entry to observe failure, in Runs 1 and 3 via `cargo test`, in Run 5 via `Cargo.toml` / `tests/dependency_policy.rs` inspection, and in Run 6 by breaking each rule).
+- Expected outcome: Any unallowlisted direct crate or AI vendor SDK crate name fails the policy check.
+- Execution: [Run 5](#run-5--2026-12-31), [Run 6](#run-6--2026-12-31)
 
 ### AC-006-1 (REQ-006)
 
@@ -178,7 +178,7 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 - Checked: REQ-001..REQ-004, AC-005-1, AC-006-2, AC-006-3 (Task 8; Rust 1.101 and PostgreSQL 18 containers on `oracle10`)
 - Commands:
-  - `cargo test --no-fail-fast` before the fixes (exit code: `101`): 7 failed, 98 passed
+  - `cargo test --no-fail-fast` before the fixes (exit code: `101`, expected): 7 failed, 98 passed
   - `cargo test --no-fail-fast`, one process for each test target (exit code: `0`)
   - `cargo clippy --all-targets -- -D warnings` (exit code: `0`)
   - `cargo fmt --check` (exit code: `0`)
@@ -212,8 +212,32 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
   ```
 - Result: AC-006-1 `PASS`. The service was not enabled in the cluster at that point.
 
+### Run 5 — 2026-12-31
+
+- Checked: REQ-005 / AC-005-1, AC-005-2 (commit `5bb3e76`; static inspection of `Cargo.toml`, `tests/dependency_policy.rs`, and `README.md`)
+- Command: `python3 -c 'import pathlib, re, tomllib; ... assert declared == allowed; assert not any(v in name for name in allowed for v in vendors); assert "get_today_lunar" in readme and "send_message" in readme; ...'` (exit code: `0`)
+- Output excerpt:
+  ```text
+  dependency_policy_ok: 15 crates verified, 0 vendor SDKs, README workflow present
+  ```
+- Result: AC-005-1 `PASS`, AC-005-2 `PASS`.
+
+### Run 6 — 2026-12-31
+
+- Checked: REQ-005 / AC-005-1, AC-005-2 (code of commit `5bb3e76`, Rust 1.101 on `oracle10`). Run 5 inspected the files but did not record its full command, and no run had shown both failures.
+- Commands:
+  - `cargo test --locked --test dependency_policy` (exit code: `0`)
+  - The same command in a scratch copy with `uuid` removed from `ALLOWED` (exit code: `101`, expected)
+  - The same command in a scratch copy with `openai-client` added to `ALLOWED` (exit code: `101`, expected)
+- Output excerpt:
+  ```text
+  test result: ok. 2 passed; 0 failed
+  test direct_dependencies_match_the_allowlist ... FAILED   (entry removed)
+  openai-client looks like a vendor SDK                     (vendor name added)
+  ```
+- Result: AC-005-1 `PASS`, AC-005-2 `PASS`.
+
 ## Real-world observations
 
 - 2026-12-31: Deployed to the arm10 cluster (`oci` commit `d2abc64`) and used through `https://bot.vinhthang.dev`. `/api/v1/status` reported `live` mode and `storage_ok: true`. Telegram accepted a keyed message, and repeating it returned `already_delivered`. After `webhook set`, Telegram delivered its three pending updates. REST and `/mcp` answered `401` without the token, and so did the webhook with a wrong secret.
-
-The owner has not confirmed these observations yet.
+- 2026-12-31: The owner confirmed live operation on the arm10 Kubernetes cluster ("the bot is deployed on arm10 k8s, and working now, ... mark the specs as done"), noting that Telegram only exposed `/today` in the command menu and requesting a follow-up delta specification for self-service user registration and the start command menu.

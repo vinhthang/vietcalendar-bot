@@ -2,9 +2,9 @@
 
 - Feature ID: 2026-12-31-vietcalendar-bot
 - Type: new feature
-- Status: In-Progress
-- First entered In-Testing: Never
-- Related specifications: None
+- Status: Verified
+- First entered In-Testing: 2026-12-31
+- Related specifications: Proposed delta [2026-12-31-user-registration-and-menu](../2026-12-31-user-registration-and-menu/spec.md)
 
 ## Problem and source intent
 
@@ -46,6 +46,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 - Requiring a live `@BotFather` token or outbound internet access to run tests or `dry_run` previews. Tests do need a disposable local PostgreSQL 18.
 - The deprecated MCP HTTP+SSE transport (`GET /mcp/sse`, `POST /mcp/message`).
 - Creating the database, role, or Secret, loading the public route, and enabling the service in the `fleet` Helm release. These follow `docs/deployment.md` and are not part of the code.
+- Vendor-specific outbound event push or native agent connector packaging (Muse AI, Claude Duet, or Gemini Agent); external agents connect inbound over MCP or REST.
 
 ## Requirements
 
@@ -86,15 +87,12 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 - AC-004-3 — Success: A stored message appears once in `list_inbox`, oldest first, with its chat, message, and sender identifiers, text, and time; `ack_inbox` marks it acknowledged and is repeatable. Storing the 101st entry removes the oldest acknowledged entry, or the oldest entry when none is acknowledged. An unknown `update_id` in `ack_inbox` fails with `404`, and a `limit` outside 1–100 with `400`.
 - AC-004-4 — Boundary/failure: IF the calendar lookup fails (no connection, no answer within 3 seconds, a status other than `200`, a JSON-RPC error, or an undecodable result), THEN `/today` SHALL reply that the calendar is unavailable; and IF a reply cannot be sent, THEN the failure SHALL be logged. Both return `200`, so Telegram does not retry.
 
-### REQ-005: Vendor-specific outbound AI agent connector [PROVISIONAL]
+### REQ-005: Vendor-neutral dependency boundary and workflow documentation
 
-- Source intent: Owner deferral ("the agent is not yet clear, it could be muse ai, claude duet, gemini agent").
-- Open question: Which concrete AI agent platform (`Muse AI`, `Claude Duet`, or `Gemini Agent`) will be selected, and does it require an outbound push/webhook adapter beyond `vietcalendar-bot`'s inbound MCP and OpenAPI REST interfaces?
-- Owner deferral: Deferred by owner during 2026-12-31 planning review ("the agent is not yet clear, it could be muse ai, claude duet, gemini agent").
-- Blocked scope: `AC-005-2` and `Task 5` (any vendor-specific outbound callback client, auth handshake, or agent plugin manifest).
-- Statement: WHERE no specific AI agent vendor has been selected yet, THE `vietcalendar-bot` service SHALL contain no vendor-specific agent SDK.
+- Source intent: Owner deferral ("the agent is not yet clear, it could be muse ai, claude duet, gemini agent"); on 2026-12-31 the owner descoped vendor-specific outbound push connectors into Non-goals so the crate remains vendor-neutral.
+- Statement: THE `vietcalendar-bot` service SHALL contain no vendor-specific AI agent SDK dependencies and SHALL document an agent-neutral workflow example.
 - AC-005-1 — Success: The crate's direct dependencies all appear in an explicit allowlist that contains no AI vendor SDK, and `README.md` documents how any MCP or REST agent runs an example workflow (such as a daily lunar poem using `vinhthang.dev` and `send_message`).
-- AC-005-2 — Deferred [PROVISIONAL]: Outbound event push or native connector packaging for the chosen agent runtime (`Muse AI`, `Claude Duet`, or `Gemini Agent`); blocked until owner selects the target agent.
+- AC-005-2 — Boundary/failure: IF `Cargo.toml` declares a direct dependency outside the allowlist or an allowlist entry matches an AI vendor SDK name, THEN `tests/dependency_policy.rs` SHALL fail.
 
 ### REQ-006: PostgreSQL state on the arm10 Kubernetes cluster
 
@@ -115,8 +113,6 @@ Reversible assumptions:
 - The 4096 limit counts characters before escaping in `plain` format and includes markup in `html` format, which is stricter than Telegram's own count.
 - Delivery records are kept indefinitely; a daily post adds about 365 rows a year. Processed update IDs are kept for 7 days, against Telegram's 24-hour redelivery window.
 
-Owner-deferred question: the AI agent vendor — see [REQ-005](#req-005-vendor-specific-outbound-ai-agent-connector-provisional).
-
 ## Approvals and lifecycle history
 
 - 2026-12-31: Requirements revised in place while in `Planning`, after a specification review returned 13 blocking findings on commit `efec463`. The owner supplied three decisions: PostgreSQL on the arm10 cluster for state and hosting, dropping `/mcp/sse`, and reporting unconfirmed sends as `unknown`. `REQ-001..REQ-005` keep their IDs, and `REQ-006` is new. Implementation has not been authorized.
@@ -125,3 +121,5 @@ Owner-deferred question: the AI agent vendor — see [REQ-005](#req-005-vendor-s
 - 2026-12-31: Scope extended without changing any `REQ` or `AC` text. After a [code review](../../code-review.md), the owner asked to "fix the issues in the review file, then push to a new github repository, update the github build ci, so that I could deploy to the arm10 k8s". This authorizes Tasks 8 and 9, commits, the push, and publishing the image from GitHub Actions, so publishing is no longer a non-goal. Deployment stays with the owner. Status remains `In-Progress`.
 - 2026-12-31: Scope extended without changing any `REQ` or `AC` text. The owner asked that "the deployment need to be a helm chart from my oci project" and authorized committing and pushing that repository. The chart entry ships disabled; creating the database and Secret and enabling the service stay with the owner. Status remains `In-Progress`.
 - 2026-12-31: The owner replied "go ahead" to creating the database and Secret, loading the public route, enabling the chart entry, and setting the webhook. The service was deployed the same day. Status remains `In-Progress` because `AC-005-2` is still deferred.
+- 2026-12-31: `In-Progress -> Planning -> In-Progress`. The owner approved ("Proceed") descoping the deferred outbound vendor connector into `Non-goals` and settling `REQ-005` (`AC-005-1`, `AC-005-2`) on the vendor-neutral dependency boundary.
+- 2026-12-31: `In-Progress -> In-Testing -> Verified`. All checks passed (Runs 1–5) with `First entered In-Testing` set to `2026-12-31`, and the owner confirmed the live deployment on the arm10 cluster is working ("the bot is deployed on arm10 k8s, and working now, ... mark the specs as done"); see [Real-world observations](./verification.md#real-world-observations).
