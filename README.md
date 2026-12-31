@@ -5,6 +5,8 @@ Agent-agnostic **Telegram Model Context Protocol (MCP) & OpenAPI REST Bridge** b
 > [!NOTE]
 > **Current Lifecycle State: `In-Progress`**
 > The [specification](docs/specs/2026-12-31-vietcalendar-bot/spec.md) was approved on 2026-12-31. The service is implemented, tested, and passed a [live test](docs/live-test-report.md) with real Telegram messages. It is not deployed yet.
+>
+> [![CI](https://github.com/vinhthang/vietcalendar-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/vinhthang/vietcalendar-bot/actions/workflows/ci.yml)
 
 ---
 
@@ -59,6 +61,8 @@ docker run -d --rm --name bot-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:554
 DATABASE_URL=postgres://postgres:test@127.0.0.1:55432/postgres cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+
+GitHub Actions runs the same checks on `arm64`, then publishes the image from `main` and from version tags.
 
 ---
 

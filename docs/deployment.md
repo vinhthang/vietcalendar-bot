@@ -2,17 +2,23 @@
 
 `vietcalendar-bot` runs as one pod on the `arm64` node, next to PostgreSQL. All state is in PostgreSQL, so the pod needs no volume.
 
-## 1. Build and publish the image
+## 1. Choose an image
 
-Build on an `arm64` machine. On `arm10`, limit the build, because it shares the node with PostgreSQL and the Kubernetes control plane:
+GitHub Actions (`.github/workflows/ci.yml`) tests every push to `main` and publishes an `arm64` image to `ghcr.io/vinhthang/vietcalendar-bot`:
+
+| Tag | Source |
+| --- | --- |
+| `sha-<commit>` | Each push to `main` or version tag |
+| `latest` | The newest push to `main` |
+| `<version>` | A Git tag such as `v0.1.0`, published as `0.1.0` |
+
+Use a version, `sha-<commit>`, or the digest from the run summary, so that a restart cannot change the version. To release one:
 
 ```bash
-podman build --cpu-period 100000 --cpu-quota 200000 --memory 4g \
-  -t ghcr.io/vinhthang/vietcalendar-bot:<version> .
-podman push ghcr.io/vinhthang/vietcalendar-bot:<version>
+git tag v0.1.0 && git push origin v0.1.0
 ```
 
-In GitHub Actions, use an `arm64` runner such as `ubuntu-24.04-arm`. The `vietcalendar` workflow builds `amd64` on `ubuntu-latest`, and that image does not start on `arm10`.
+The nodes have no registry credentials, so the package must be public.
 
 ## 2. Create the database
 
@@ -57,7 +63,7 @@ spec:
         kubernetes.io/arch: arm64
       containers:
         - name: vietcalendar-bot
-          image: ghcr.io/vinhthang/vietcalendar-bot:<version>
+          image: ghcr.io/vinhthang/vietcalendar-bot:<tag>
           ports:
             - { name: http, containerPort: 8080 }
           env:
