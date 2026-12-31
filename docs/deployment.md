@@ -32,101 +32,58 @@ CREATE DATABASE vietcalendar_bot OWNER vietcalendar_bot;
 
 Generate the password with `openssl rand -hex 32`, since other characters may need percent-encoding in the URL. The service creates and upgrades its own tables at startup.
 
-## 3. Create the Secrets
+## 3. Create the Secret
 
-| Secret | Key | Value |
+The pod reads every credential from one Secret, `vietcalendar-bot-secrets` in namespace `apps`. The chart never renders it.
+
+| Key | Required | Value |
 | --- | --- | --- |
-| `postgres-secret` | `VIETCALENDAR_BOT_DATABASE_URL` | `postgres://vietcalendar_bot:<password>@postgres.data.svc:5432/vietcalendar_bot` |
-| `vietcalendar-bot-secret` | `MCP_AUTH_TOKEN` | `openssl rand -hex 32`. Agents send it as the Bearer token. |
-| `vietcalendar-bot-secret` | `TELEGRAM_WEBHOOK_SECRET` | `openssl rand -hex 32` |
-| `vietcalendar-bot-secret` | `TELEGRAM_BOT_TOKEN` | From [@BotFather](botfather_setup.md). Leave the key out to run in `dry_run` mode. |
+| `DATABASE_URL` | Yes | `postgres://vietcalendar_bot:<password>@postgres.data.svc.cluster.local:5432/vietcalendar_bot` |
+| `MCP_AUTH_TOKEN` | Yes | `openssl rand -hex 32`. Agents send it as the Bearer token. |
+| `TELEGRAM_WEBHOOK_SECRET` | For the webhook | `openssl rand -hex 32` |
+| `TELEGRAM_BOT_TOKEN` | No | From [@BotFather](botfather_setup.md). Leave the key out to run in `dry_run` mode. |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | No | Comma-separated chat IDs. |
+| `TELEGRAM_CHAT_ID` | No | The default chat. |
 
-## 4. Add the workload to the `fleet` chart
+Put them in a file outside any repository, one `KEY=value` per line without quotes, then:
 
-```yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: vietcalendar-bot
-  namespace: apps
-  labels: { app: vietcalendar-bot }
-spec:
-  replicas: 1
-  strategy: { type: Recreate }
-  selector:
-    matchLabels: { app: vietcalendar-bot }
-  template:
-    metadata:
-      labels: { app: vietcalendar-bot }
-    spec:
-      nodeSelector:
-        kubernetes.io/arch: arm64
-      containers:
-        - name: vietcalendar-bot
-          image: ghcr.io/vinhthang/vietcalendar-bot:<tag>
-          ports:
-            - { name: http, containerPort: 8080 }
-          env:
-            - name: DATABASE_URL
-              valueFrom:
-                secretKeyRef: { name: postgres-secret, key: VIETCALENDAR_BOT_DATABASE_URL }
-            - name: VIETCALENDAR_URL
-              value: http://vietcalendar.apps.svc:8087
-            - name: PUBLIC_HOSTS
-              value: <public-host>
-            - name: TELEGRAM_ALLOWED_CHAT_IDS
-              value: "<chat-id>,<chat-id>"
-            - name: TELEGRAM_CHAT_ID
-              value: "<default-chat-id>"
-          envFrom:
-            - secretRef: { name: vietcalendar-bot-secret }
-          readinessProbe:
-            httpGet: { path: /health, port: http }
-          livenessProbe:
-            httpGet: { path: /health, port: http }
-            periodSeconds: 20
-          resources:
-            requests: { cpu: 10m, memory: 32Mi }
-            limits: { memory: 128Mi }
-          securityContext:
-            runAsNonRoot: true
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: { drop: [ALL] }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: vietcalendar-bot
-  namespace: apps
-spec:
-  type: NodePort
-  selector: { app: vietcalendar-bot }
-  ports:
-    - { name: http, port: 8080, targetPort: http }
+```bash
+kubectl -n apps create secret generic vietcalendar-bot-secrets --from-env-file=<file>
 ```
 
+## 4. Load the public route
+
+`bot.vinhthang.dev` is in [`caddy/Caddyfile`](https://github.com/vinhthang/oci/blob/main/caddy/Caddyfile) of the `oci` repository. The Caddyfile is not deployed by a push, so run `scripts/gitops-sync.sh` there.
+
+- The route has no login page, because Telegram and agents cannot sign in. Every route that changes anything already checks a secret.
+- `/mcp` answers `403` for any host that is not in `PUBLIC_HOSTS`. The chart lists `bot.vinhthang.dev` and `vietcalendar-bot.apps.svc.cluster.local` (`vietcalendarBot.publicHosts`).
+
+## 5. Enable it in the `fleet` chart
+
+The Deployment and Service are in the [`vinhthang-fleet` chart](https://github.com/vinhthang/oci/blob/main/charts/vinhthang-fleet/templates/apps/vietcalendar-bot.yaml) of the `oci` repository. They run one replica on port `8089` (NodePort `30025`) with this node selector, because the image is `arm64` only:
+
+```yaml
+nodeSelector:
+  kubernetes.io/arch: arm64
+  kubernetes.io/hostname: arm10
+```
+
+In `charts/vinhthang-fleet/values.yaml`, set `vietcalendarBot.enabled: true` and push to `main`. **A push to `main` of `oci` deploys the whole fleet.** To update the bot later, change `vietcalendarBot.image.tag` and `digest` the same way; the chart uses the digest.
+
 `/health` does not check the database, so a PostgreSQL restart does not restart the bot. `GET /api/v1/status` reports `storage_ok`.
-
-## 5. Expose it
-
-Route a public HTTPS hostname to the Service, as for `vietcalendar.vinhthang.dev`.
-
-- List that hostname in `PUBLIC_HOSTS`, without `https://`. Otherwise `/mcp` answers `403` to every remote client. If an agent runs inside the cluster, also list the name it uses, such as `vietcalendar-bot.apps.svc`.
-- Do not put a login page such as `central-oauth2-proxy` in front of it. Telegram and the agent cannot sign in, and every route that changes anything already checks a secret.
 
 ## 6. Check it
 
 ```bash
-curl https://<public-host>/health
-curl -H "Authorization: Bearer $MCP_AUTH_TOKEN" https://<public-host>/api/v1/status
+curl https://bot.vinhthang.dev/health
+curl -H "Authorization: Bearer $MCP_AUTH_TOKEN" https://bot.vinhthang.dev/api/v1/status
 ```
 
 Then activate Telegram from inside the pod, which already has the settings:
 
 ```bash
 kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot check
-kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot webhook set https://<public-host>/telegram/webhook
+kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot webhook set https://bot.vinhthang.dev/telegram/webhook
 kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot webhook info
 ```
 
@@ -134,9 +91,9 @@ After changing `TELEGRAM_WEBHOOK_SECRET`, restart the pod and run `webhook set` 
 
 ## Connect an agent
 
-- **Remote MCP:** `https://<public-host>/mcp` with the header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
-- **Local MCP over stdio:** run `vietcalendar-bot mcp` with `BOT_URL=https://<public-host>` and `MCP_AUTH_TOKEN`. It forwards to the service and needs no database access.
-- **REST:** `https://<public-host>/swagger-ui/` documents `/api/v1/*`.
+- **Remote MCP:** `https://bot.vinhthang.dev/mcp` with the header `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+- **Local MCP over stdio:** run `vietcalendar-bot mcp` with `BOT_URL=https://bot.vinhthang.dev` and `MCP_AUTH_TOKEN`. It forwards to the service and needs no database access.
+- **REST:** `https://bot.vinhthang.dev/swagger-ui/` documents `/api/v1/*`.
 
 ## When a delivery is `unknown`
 

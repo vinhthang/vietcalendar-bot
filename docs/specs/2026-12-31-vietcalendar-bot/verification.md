@@ -122,9 +122,9 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
 
 ### AC-006-1 (REQ-006)
 
-- Method: Build the image natively on `arm10` with `podman build`, limited to 2 CPUs and 4 GB, and inspect its architecture and user. Start it against an empty PostgreSQL 18, create a delivery, a processed update, and an inbox entry, then replace the container and read them back (`INV-5`). Inspect the pod example in `docs/deployment.md`. Build and publish the image with `.github/workflows/ci.yml`, and pull it on `arm10`.
-- Expected outcome: The image architecture is `arm64`, the user is not root, the example sets `kubernetes.io/arch: arm64`, migrations run once, and every record is still present. The published image starts on `arm10`.
-- Execution: [Run 2](#run-2--2026-12-31)
+- Method: Build the image natively on `arm10` with `podman build`, limited to 2 CPUs and 4 GB, and inspect its architecture and user. Start it against an empty PostgreSQL 18, create a delivery, a processed update, and an inbox entry, then replace the container and read them back (`INV-5`). Inspect the node selector in `docs/deployment.md` and in the rendered `fleet` chart. Build and publish the image with `.github/workflows/ci.yml`, and pull it on `arm10`.
+- Expected outcome: The image architecture is `arm64`, the user is not root, both set `kubernetes.io/arch: arm64`, migrations run once, and every record is still present. The published image starts on `arm10`.
+- Execution: [Run 2](#run-2--2026-12-31), [Run 4](#run-4--2026-12-31)
 
 ### AC-006-2 (REQ-006)
 
@@ -191,6 +191,26 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
   test result: ok. 28 passed; 0 failed; 0 ignored   (tests/integration_test.rs)
   ```
 - Result: AC-001-1..AC-001-4 `PASS`, AC-002-1..AC-002-4 `PASS`, AC-003-1..AC-003-5 `PASS`, AC-004-1..AC-004-4 `PASS`, AC-005-1 `PASS`, AC-006-2 `PASS`, AC-006-3 `PASS`.
+
+### Run 4 — 2026-12-31
+
+- Checked: REQ-006 / AC-006-1 (Tasks 9 and 10; commit `4d463fa`, image `ghcr.io/vinhthang/vietcalendar-bot@sha256:756dadcdf22246f70b5be6672908b36bbaad626c492db65a37331dbc20e886ef`)
+- Commands:
+  - `.github/workflows/ci.yml` on GitHub, [run 52954601841](https://github.com/vinhthang/vietcalendar-bot/actions/runs/52954601841) (exit code: `0`): "Test and lint" and "Build and publish the image" both succeeded
+  - `podman pull` with an empty credentials file, then `podman run --rm --read-only --cap-drop ALL <image> --version` on `arm10` (exit code: `0`)
+  - `bash persist.sh` on `arm10` against the published image: the same check as in Run 2 (exit code: `0`)
+  - `helm template charts/vinhthang-fleet --set vietcalendarBot.enabled=true` in `oci` (exit code: `0`)
+  - `python3 -m pytest tests/` in `oci` (exit code: `0`): 65 passed
+- Output excerpt:
+  ```text
+  vietcalendar-bot 0.1.0
+  arch=arm64 user=65532
+  "status":"dry_run_preview"
+  "status":"already_delivered"   (after the container was replaced)
+  total_buffered=1, processed update 5 present, one applied migration
+  nodeSelector: kubernetes.io/arch: arm64, kubernetes.io/hostname: arm10
+  ```
+- Result: AC-006-1 `PASS`. The service is not enabled in the cluster yet.
 
 ## Real-world observations
 

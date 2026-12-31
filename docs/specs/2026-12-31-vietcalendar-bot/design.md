@@ -151,4 +151,4 @@ The inbox transaction takes a PostgreSQL advisory lock, because two concurrent i
 ## Dependencies and unresolved design work
 
 - `REQ-005 [PROVISIONAL]` (`AC-005-2`): The outbound agent notification protocol stays undesigned until the owner chooses among `Muse AI`, `Claude Duet`, and `Gemini Agent`. It does not block the other requirements.
-- Before activation, the owner provides the database and role, the Secret keys, the public hostname, and the `fleet` chart entry described in `docs/deployment.md`.
+- Before activation, the owner provides the database and role, the Secret keys, and the public route, then enables the service in the `fleet` chart, as described in `docs/deployment.md`.

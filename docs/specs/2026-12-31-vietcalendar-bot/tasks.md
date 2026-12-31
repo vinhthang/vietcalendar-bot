@@ -86,13 +86,23 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 
 ## Task 9: GitHub Actions
 
-- [ ] Complete the work and its applicable checks.
+- [x] Complete the work and its applicable checks.
 - Covers: REQ-006 / AC-006-1
 - Files: `.github/workflows/ci.yml`, `docs/deployment.md`, `README.md`
 - Dependencies: Task 8
 - Blocked by: None
 - Work: Test on an `arm64` runner with a PostgreSQL 18 service, then publish the image to `ghcr.io` from `main` and version tags. A failing test first does not apply to a workflow; its first run on GitHub is the check.
-- Completion evidence: Not executed.
+- Completion evidence: [Run 4](./verification.md#run-4--2026-12-31). The first run tested, built, and published the image, and `arm10` pulled it without credentials.
+
+## Task 10: Fleet chart entry
+
+- [x] Complete the work and its applicable checks.
+- Covers: REQ-006 / AC-006-1
+- Files: `docs/deployment.md`
+- Dependencies: Task 9
+- Blocked by: None
+- Work: In the [`oci` repository](https://github.com/vinhthang/oci/commit/0e8a561), add the bot to the umbrella chart, pinned to the published digest and disabled until its Secret exists, and add the public route. Point the deployment guide at the chart instead of repeating the manifests.
+- Completion evidence: RED: 4 of the 30 tests in the three changed `oci` test files failed before the chart, route, and ADR existed. GREEN: all 65 `oci` tests passed at `oci` commit `0e8a561`; see [Run 4](./verification.md#run-4--2026-12-31).
 
 ## Gate 2: traceability and readiness
 
@@ -117,7 +127,7 @@ Tasks run in sequence, because most of them add a module to `src/lib.rs`. Storag
 | REQ-004 | AC-004-4 | [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 3](#task-3-http-clients), [Task 4](#task-4-server-routes) | [AC-004-4](./verification.md#ac-004-4-req-004) | PASS — lookup and reply failures mapped |
 | REQ-005 | AC-005-1 | [Rationale](./decisions.md#architectural-rationale) | [Components](./design.md#components) | [Task 1](#task-1-core-models), [Task 7](#task-7-container-and-deployment-guide) | [AC-005-1](./verification.md#ac-005-1-req-005) | PASS — dependency allowlist and README example mapped |
 | REQ-005 | AC-005-2 | [Rationale](./decisions.md#architectural-rationale) | [Unresolved](./design.md#dependencies-and-unresolved-design-work) | [Task 5](#task-5-agent-hook) | [AC-005-2](./verification.md#ac-005-2-req-005) | BLOCKED — pending owner selection among Muse AI, Claude Duet, and Gemini Agent |
-| REQ-006 | AC-006-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 7](#task-7-container-and-deployment-guide), [Task 9](#task-9-github-actions) | [AC-006-1](./verification.md#ac-006-1-req-006) | PASS — image, migrations, and persistence mapped |
+| REQ-006 | AC-006-1 | [Rationale](./decisions.md#architectural-rationale) | [Interfaces](./design.md#interfaces-and-flow) | [Task 2](#task-2-storage-and-rendering), [Task 7](#task-7-container-and-deployment-guide), [Task 9](#task-9-github-actions), [Task 10](#task-10-fleet-chart-entry) | [AC-006-1](./verification.md#ac-006-1-req-006) | PASS — image, migrations, and persistence mapped |
 | REQ-006 | AC-006-2 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 1](#task-1-core-models), [Task 6](#task-6-command-line-and-stdio), [Task 8](#task-8-code-review-fixes) | [AC-006-2](./verification.md#ac-006-2-req-006) | PASS — startup failure without leaking the URL mapped |
 | REQ-006 | AC-006-3 | [Rationale](./decisions.md#architectural-rationale) | [Boundaries](./design.md#boundaries-and-recovery) | [Task 4](#task-4-server-routes), [Task 8](#task-8-code-review-fixes) | [AC-006-3](./verification.md#ac-006-3-req-006) | PASS — database loss and recovery mapped |
 

@@ -45,7 +45,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 - Re-implementing solar-to-lunar conversion (owned by `vietcalendar`).
 - Requiring a live `@BotFather` token or outbound internet access to run tests or `dry_run` previews. Tests do need a disposable local PostgreSQL 18.
 - The deprecated MCP HTTP+SSE transport (`GET /mcp/sse`, `POST /mcp/message`).
-- Creating the database, role, Secret, or public hostname, editing the `fleet` Helm release, and deploying. The owner does these using `docs/deployment.md`.
+- Creating the database, role, or Secret, loading the public route, and enabling the service in the `fleet` Helm release. The owner does these using `docs/deployment.md`.
 
 ## Requirements
 
@@ -108,7 +108,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 
 Reversible assumptions:
 
-- The bot uses its own database and role, `vietcalendar_bot`, in the cluster PostgreSQL, with the URL stored under its own key in `postgres-secret`, as `umami` does.
+- The bot uses its own database and role, `vietcalendar_bot`, in the cluster PostgreSQL, with the URL stored in the bot's own Secret, `vietcalendar-bot-secrets`.
 - `VIETCALENDAR_URL` defaults to `https://vietcalendar.vinhthang.dev`; on the cluster it is set to `http://vietcalendar.apps.svc:8087`.
 - The owner will give the bot a public HTTPS hostname and list it in `PUBLIC_HOSTS`. Telegram webhooks and any agent outside the cluster need it; the build and tests do not.
 - `html` text is trusted because only the authenticated agent can send it. Malformed markup is reported by Telegram as `telegram_rejected`; `dry_run` does not detect it.
@@ -123,3 +123,4 @@ Owner-deferred question: the AI agent vendor — see [REQ-005](#req-005-vendor-s
 - 2026-12-31: `REQ-006` and `AC-006-1` narrowed in place, while in `Planning`, from two image architectures to `linux/arm64` only, as agreed by the owner. The owner also reported having a bot token from `@BotFather`; its value is not recorded in this repository. Implementation has not been authorized.
 - 2026-12-31: `Planning -> In-Progress`. The owner replied "approved" to "accept the spec, with code and tests on `oracle10` and the image on `arm10`". This covers `REQ-001..REQ-004`, `AC-005-1`, and `REQ-006` (Tasks 1, 2, 3, 4, 6, and 7). It does not cover `AC-005-2` (Task 5), commits, pushes, publishing, or deployment.
 - 2026-12-31: Scope extended without changing any `REQ` or `AC` text. After a [code review](../../code-review.md), the owner asked to "fix the issues in the review file, then push to a new github repository, update the github build ci, so that I could deploy to the arm10 k8s". This authorizes Tasks 8 and 9, commits, the push, and publishing the image from GitHub Actions, so publishing is no longer a non-goal. Deployment stays with the owner. Status remains `In-Progress`.
+- 2026-12-31: Scope extended without changing any `REQ` or `AC` text. The owner asked that "the deployment need to be a helm chart from my oci project" and authorized committing and pushing that repository. The chart entry ships disabled; creating the database and Secret and enabling the service stay with the owner. Status remains `In-Progress`.
