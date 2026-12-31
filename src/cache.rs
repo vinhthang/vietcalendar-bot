@@ -400,6 +400,8 @@ mod tests {
                 effect == Change::Registered
             );
         }
+        change(&cache, 6, Change::NotRegistered).await;
+        assert!(!database.lookup(&cache, 6).await);
         assert_eq!(database.reads(), 1);
     }
 
@@ -418,8 +420,9 @@ mod tests {
         }
         // A registration always counts, and known chats are still known.
         change(&cache, 20_001, Change::Registered).await;
-        change(&cache, 1, Change::NotRegistered).await;
         assert!(database.lookup(&cache, 20_001).await);
+        change(&cache, 20_001, Change::NotRegistered).await;
+        assert!(!database.lookup(&cache, 20_001).await);
         assert!(!database.lookup(&cache, 1).await);
         assert_eq!(database.reads(), 10_002);
 

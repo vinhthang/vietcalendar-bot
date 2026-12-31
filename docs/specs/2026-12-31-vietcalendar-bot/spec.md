@@ -4,7 +4,7 @@
 - Type: new feature
 - Status: Verified
 - First entered In-Testing: 2026-12-31
-- Related specifications: Proposed delta [2026-12-31-user-registration-and-menu](../2026-12-31-user-registration-and-menu/spec.md)
+- Related specifications: Changed by [2026-12-31-user-registration-and-menu](../2026-12-31-user-registration-and-menu/spec.md)
 
 ## Problem and source intent
 
@@ -52,6 +52,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 
 ### REQ-001: Vendor-neutral MCP and OpenAPI REST control surface
 
+- Current contract: Changed by [2026-12-31-user-registration-and-menu/REQ-009](../2026-12-31-user-registration-and-menu/spec.md#req-009-registered-user-discovery-over-mcp-and-openapi-rest)
 - Source intent: Owner selection ("Expose an MCP server (HTTP /mcp, /mcp/sse, and stdio with Bearer auth — matching vietcalendar) + REST API") and "the agent is not yet clear, it could be muse ai, claude duet, gemini agent". On 2026-12-31 the owner chose to drop `/mcp/sse`.
 - Statement: THE `vietcalendar-bot` service SHALL expose the operations `get_bot_status`, `send_message`, `get_delivery_status`, `list_inbox`, and `ack_inbox` with identical behavior over MCP Streamable HTTP (`POST /mcp`), MCP `stdio`, and OpenAPI 3.1 REST (`/api/v1/*`), requiring Bearer authentication on `/mcp` and `/api/v1/*`.
 - AC-001-1 — Success: `tools/list` returns exactly the five operations, and `tools/call` returns the same JSON body as the matching REST route, over both `POST /mcp` and `stdio`, for clients using `2026-07-28` and for clients that open with `initialize` on `2025-03-26`, `2025-06-18`, or `2025-11-25`. `GET /api-docs/openapi.json` declares `3.1.0` and describes every `/api/v1/*` route.
@@ -61,6 +62,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 
 ### REQ-002: Pre-BotFather dry-run mode and Telegram onboarding CLI
 
+- Current contract: Changed by [2026-12-31-user-registration-and-menu/REQ-008](../2026-12-31-user-registration-and-menu/spec.md#req-008-public-command-menu-start-directory-and-automatic-telegram-menu-sync)
 - Source intent: "The telegram bot setup or register is not done".
 - Statement: WHILE `DRY_RUN=true`, or WHILE `TELEGRAM_BOT_TOKEN` is unset or empty and `DRY_RUN` is unset, THE `vietcalendar-bot` service SHALL run in `dry_run` mode and make no Telegram request; and THE CLI SHALL provide `check` and `webhook set|info|delete` for activating the bot after registration.
 - AC-002-1 — Success: In `dry_run` mode, `get_bot_status` reports `mode: "dry_run"` and whether a token is configured, and `send_message` applies every validation and returns the rendered message with `status: "dry_run_preview"` and `message_id: -1`, with zero Telegram requests.
@@ -70,6 +72,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 
 ### REQ-003: Allowlisted messaging with at most one automatic send per key
 
+- Current contract: Changed by [2026-12-31-user-registration-and-menu/REQ-007](../2026-12-31-user-registration-and-menu/spec.md#req-007-self-service-private-chat-user-registration-and-removal)
 - Source intent: "The daily poet is an example", with duplicate-delivery protection and chat allowlisting. For sends Telegram never confirms, the owner chose on 2026-12-31: "Stop, report unknown (Recommended)".
 - Statement: WHEN `send_message` is invoked, THE `vietcalendar-bot` service SHALL validate the target chat and rendered text, durably claim the `idempotency_key` when one is given, and send the message, never sending again for the same mode, chat, and key unless the caller sets `force: true` or Telegram certainly did not accept the earlier attempt.
 - AC-003-1 — Success: A valid call to an allowlisted chat returns `delivered` with Telegram's `message_id`. Repeating it with the same key returns `already_delivered` with that `message_id` and makes no Telegram request, even if the text differs. Repeating it with `force: true` sends again and stores the new `message_id`. In `plain` format (the default) all caller text is HTML-escaped; in `html` format `text` is passed through as Telegram HTML while `title`, `header`, and `footer` are still escaped.
@@ -80,6 +83,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 
 ### REQ-004: Telegram webhook, built-in today lunar lookup, and bounded inbox
 
+- Current contract: Changed by [2026-12-31-user-registration-and-menu/REQ-007](../2026-12-31-user-registration-and-menu/spec.md#req-007-self-service-private-chat-user-registration-and-removal), [2026-12-31-user-registration-and-menu/REQ-008](../2026-12-31-user-registration-and-menu/spec.md#req-008-public-command-menu-start-directory-and-automatic-telegram-menu-sync), [2026-12-31-user-registration-and-menu/REQ-010](../2026-12-31-user-registration-and-menu/spec.md#req-010-inbox-shared-with-public-senders)
 - Source intent: Owner selection of webhook handling (`/start`, `/today` via `vinhthang.dev`, and bounded MCP inbox buffering for external agents). Its original scale-to-zero premise no longer applies; [ADR-002](./decisions.md#adr-002-telegram-webhook-instead-of-long-polling) re-examines the choice.
 - Statement: WHEN Telegram posts an update to `POST /telegram/webhook` with the correct `X-Telegram-Bot-Api-Secret-Token`, THE `vietcalendar-bot` service SHALL act on it at most once, answering `/start` and `/today` in allowlisted chats and storing other text messages from those chats in an inbox of at most 100 entries.
 - AC-004-1 — Success: `/today` (with or without an `@name` suffix) replies with the Vietnam (`UTC+7`) solar date, the lunar date including leap-month status, and holiday status from `get_today_lunar` at `VIETCALENDAR_URL`, including a lunar February 30. `/start` replies with a short usage message.
@@ -96,6 +100,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 
 ### REQ-006: PostgreSQL state on the arm10 Kubernetes cluster
 
+- Current contract: Changed by [2026-12-31-user-registration-and-menu/REQ-011](../2026-12-31-user-registration-and-menu/spec.md#req-011-versioned-and-reversible-database-changes)
 - Source intent: "it is my k8s postgresql database, it will be deployed on my arm10 k8s env". On 2026-12-31 the owner agreed to build for `arm64` only.
 - Statement: THE `vietcalendar-bot` service SHALL run from a `linux/arm64` container image on the `arm64` node of the arm10 cluster and keep all delivery, update, and inbox state in the PostgreSQL database named by `DATABASE_URL`.
 - AC-006-1 — Success: The image builds for `linux/arm64` and runs as a non-root user, and `docs/deployment.md` pins the pod with the node selector `kubernetes.io/arch: arm64`. `serve` creates its schema in an empty database, starts unchanged against an existing one, and still has every delivery record, processed update, and inbox entry after the process is replaced.

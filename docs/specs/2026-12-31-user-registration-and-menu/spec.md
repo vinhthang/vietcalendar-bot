@@ -2,9 +2,9 @@
 
 - Feature ID: 2026-12-31-user-registration-and-menu
 - Type: enhancement
-- Status: In-Progress
-- First entered In-Testing: Never
-- Related specifications: Proposed: Changes [2026-12-31-vietcalendar-bot](../2026-12-31-vietcalendar-bot/spec.md)
+- Status: In-Testing
+- First entered In-Testing: 2026-12-31
+- Related specifications: Implemented: Changes [2026-12-31-vietcalendar-bot](../2026-12-31-vietcalendar-bot/spec.md)
 
 ## Problem and source intent
 
@@ -130,3 +130,4 @@ No owner-deferred questions remain.
 
 - 2026-12-31: Requirements revised in place while in `Planning`, after a specification review at the owner's request ("there are new requirements, review and revise them for me"). `REQ-007..REQ-009` keep their IDs and gain criteria, `list_users` is now paged, and `REQ-010..REQ-012` are new. `REQ-011` and `REQ-012` record requests the owner added during the review. Implementation was not authorized at that point.
 - 2026-12-31: `Planning -> In-Progress`. The owner approved the revised package `REQ-007..REQ-012` for implementation ("approved, you commit the changes and start implementation"), with builds and tests in Docker on `oracle10`. This does not cover a release or a change in the `oci` repository.
+- 2026-12-31: `In-Progress -> In-Testing`. All six tasks are complete and every criterion passed in Runs 4, 7, and 8. The owner approved pushing the branch ("push the branch when all checks pass"). Release, deployment, and real-world use are pending.

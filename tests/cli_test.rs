@@ -698,6 +698,48 @@ async fn sigterm_waits_for_a_send_whose_caller_left(_: PgPoolOptions, options: P
     assert_eq!(delivery["status"], "delivered");
 }
 
+/// AC-012-2: `serve` starts with a Redis that is down, and with one that never
+/// answers, and says so without the password.
+#[sqlx::test]
+async fn serve_runs_and_warns_without_redis(_: PgPoolOptions, options: PgConnectOptions) {
+    let database = options.to_url_lossy().to_string();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    for (update_id, redis_port) in [(1, 1), (2, silent_port)] {
+        let port = free_port().to_string();
+        let redis = format!("redis://:hidden-password@127.0.0.1:{redis_port}");
+        let environment = [
+            ("DATABASE_URL", database.as_str()),
+            ("MCP_AUTH_TOKEN", AUTH),
+            ("PORT", &port),
+            ("REDIS_URL", &redis),
+            ("TELEGRAM_WEBHOOK_SECRET", common::HOOK_SECRET),
+        ];
+        let mut child = bot(&["serve"], &environment)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = child.stderr.take().unwrap();
+        let url = format!("http://127.0.0.1:{port}");
+        eventually("the server is healthy", async || {
+            let health = reqwest::get(format!("{url}/health")).await;
+            health.is_ok_and(|response| response.status() == 200)
+        })
+        .await;
+        let hook = reqwest::Client::new()
+            .post(format!("{url}/telegram/webhook"))
+            .header("X-Telegram-Bot-Api-Secret-Token", common::HOOK_SECRET)
+            .json(&text_update(update_id, 5, "/register"));
+        assert_eq!(hook.send().await.unwrap().status(), 200);
+        child.kill().await.unwrap();
+        let mut printed = String::new();
+        log.read_to_string(&mut printed).await.unwrap();
+        let warned = |line: &str| line.contains("WARN") && line.contains("Redis");
+        assert!(printed.lines().any(warned), "{printed}");
+        assert!(!printed.contains("hidden"), "{printed}");
+    }
+}
+
 // ---- REQ-011: migrations ----
 
 async fn printed(arguments: &[&str], database: &str) -> Value {
