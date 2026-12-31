@@ -196,7 +196,7 @@ impl ServeConfig {
                 .into_iter()
                 .collect(),
             auth_token: env.auth_token()?,
-            database_url: Secret::new(env.require("DATABASE_URL")?),
+            database_url: database_url(env)?,
             redis_url: env.redis_url()?,
             public_hosts: env.list("PUBLIC_HOSTS", host_entry)?,
             vietcalendar_url: env.base_url("VIETCALENDAR_URL", DEFAULT_VIETCALENDAR_URL)?,
@@ -208,6 +208,11 @@ impl ServeConfig {
 fn host_entry(entry: &str) -> Option<String> {
     let is_host = !entry.is_empty() && !entry.contains(['/', ' ']);
     is_host.then(|| entry.to_owned())
+}
+
+/// The only setting of `migrate`.
+pub fn database_url(env: &Env) -> Result<Secret, ConfigError> {
+    env.require("DATABASE_URL").map(Secret::new)
 }
 
 /// Settings for `check` and `webhook`, which ignore `DRY_RUN`.

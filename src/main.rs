@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::oneshot;
 use vietcalendar_bot::config::{
-    Env, RemoteConfig, ServeConfig, TelegramConfig, webhook_secret, webhook_url,
+    Env, RemoteConfig, ServeConfig, TelegramConfig, database_url, webhook_secret, webhook_url,
 };
 use vietcalendar_bot::handlers;
 use vietcalendar_bot::mcp::BotServer;
@@ -40,6 +40,9 @@ enum Command {
     /// Manage the Telegram webhook
     #[command(subcommand)]
     Webhook(Webhook),
+    /// Inspect or undo changes to the database schema, which `serve` applies
+    #[command(subcommand)]
+    Migrate(Migrate),
 }
 
 #[derive(Subcommand)]
@@ -50,6 +53,14 @@ enum Webhook {
     Info,
     /// Stop sending updates
     Delete,
+}
+
+#[derive(Subcommand)]
+enum Migrate {
+    /// List every migration and whether it is applied
+    Status,
+    /// Undo every migration above this version, deleting the data it added
+    Undo { version: i64 },
 }
 
 #[tokio::main]
@@ -64,6 +75,7 @@ async fn main() -> ExitCode {
         Command::Mcp => mcp(&env).await,
         Command::Check => check(&env).await,
         Command::Webhook(action) => webhook(&env, action).await,
+        Command::Migrate(action) => migrate(&env, action).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -139,6 +151,14 @@ async fn webhook(env: &Env, action: Webhook) -> Result<(), Failure> {
         }
         Webhook::Info => telegram.get_webhook_info().await?,
         Webhook::Delete => telegram.delete_webhook().await?,
+    })
+}
+
+async fn migrate(env: &Env, action: Migrate) -> Result<(), Failure> {
+    let store = Store::open(&database_url(env)?).await?;
+    print_result(match action {
+        Migrate::Status => json!(store.migration_status().await?),
+        Migrate::Undo { version } => json!({ "undone": store.undo_migrations(version).await? }),
     })
 }
 

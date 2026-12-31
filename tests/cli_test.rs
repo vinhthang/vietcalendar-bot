@@ -557,3 +557,184 @@ async fn sigterm_waits_for_a_send_whose_caller_left(_: PgPoolOptions, options: P
     let delivery = server.get(&format!("/deliveries/{KEY}")).await;
     assert_eq!(delivery["status"], "delivered");
 }
+
+// ---- REQ-011: migrations ----
+
+async fn printed(arguments: &[&str], database: &str) -> Value {
+    let output = run(arguments, &[("DATABASE_URL", database)]).await;
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{arguments:?} {errors}");
+    serde_json::from_slice(&output.stdout).expect("standard output carries only the result")
+}
+
+/// The version, whether it is applied, and whether the program knows it.
+async fn migration_status(database: &str) -> Vec<(i64, bool, bool)> {
+    let status = printed(&["migrate", "status"], database).await;
+    let entries = status.as_array().unwrap();
+    for entry in entries {
+        assert!(!entry["description"].as_str().unwrap().is_empty());
+        let applied = entry["applied"].as_bool().unwrap();
+        assert_eq!(entry["installed_on"].is_string(), applied, "{entry}");
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["version"].as_i64().unwrap(),
+                entry["applied"].as_bool().unwrap(),
+                entry.get("known").is_none(),
+            )
+        })
+        .collect()
+}
+
+/// AC-011-1
+#[sqlx::test(migrations = false)]
+async fn migrations_are_listed_applied_once_and_undone(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let database = options.to_url_lossy().to_string();
+    let pool = PgPool::connect_with(options).await.unwrap();
+    let pending = vec![(1, false, true), (2, false, true)];
+    let applied = vec![(1, true, true), (2, true, true)];
+    let tables = async || -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(migration_status(&database).await, pending);
+    assert_eq!(tables().await, 0, "the status changes nothing");
+
+    // Two processes that start together do not get in each other's way.
+    let telegram = MockTelegram::start().await;
+    let (first, second) = tokio::join!(
+        Server::start(free_port(), &database, &telegram.url),
+        Server::start(free_port(), &database, &telegram.url),
+    );
+    assert_eq!(migration_status(&database).await, applied);
+    let sent = first.send(json!({ "text": "x", "idempotency_key": KEY }));
+    assert_eq!(sent.await.unwrap().status(), 200);
+    let hook = second
+        .http
+        .post(format!("{}/telegram/webhook", second.url))
+        .header("X-Telegram-Bot-Api-Secret-Token", common::HOOK_SECRET)
+        .json(&text_update(1, 42, "hello"));
+    assert_eq!(hook.send().await.unwrap().status(), 200);
+    drop((first, second));
+
+    let undone = printed(&["migrate", "undo", "1"], &database).await;
+    assert_eq!(undone, json!({ "undone": [2] }));
+    let undone = printed(&["migrate", "undo", "1"], &database).await;
+    assert_eq!(undone, json!({ "undone": [] }));
+    let now = migration_status(&database).await;
+    assert_eq!(now, [(1, true, true), (2, false, true)]);
+
+    let server = Server::start(free_port(), &database, &telegram.url).await;
+    assert_eq!(migration_status(&database).await, applied);
+    let delivery = server.get(&format!("/deliveries/{KEY}")).await;
+    assert_eq!(delivery["status"], "delivered");
+    assert_eq!(server.get("/inbox").await["total_buffered"], 1);
+    let updates: i64 = sqlx::query_scalar("SELECT count(*) FROM processed_updates")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(updates, 1);
+}
+
+/// AC-011-2
+#[sqlx::test]
+async fn a_database_that_does_not_fit_is_left_alone(_: PgPoolOptions, options: PgConnectOptions) {
+    let database = options.to_url_lossy().to_string();
+    let pool = PgPool::connect_with(options).await.unwrap();
+    let serve = [
+        ("DATABASE_URL", database.as_str()),
+        ("MCP_AUTH_TOKEN", AUTH),
+        ("PORT", "0"),
+    ];
+    let records = async || -> Vec<(i64, Vec<u8>)> {
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+    };
+    let refused = async |arguments: &[&str], mentions: &str| {
+        let before = records().await;
+        let printed = failure(arguments, &serve).await;
+        assert!(printed.contains(mentions), "{mentions}: {printed}");
+        assert_eq!(records().await, before, "{arguments:?}");
+        let users: bool = sqlx::query_scalar("SELECT to_regclass('bot_users') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(users, "{arguments:?}");
+    };
+    for version in ["0", "7"] {
+        let expected = format!("migration {version} does not exist");
+        refused(&["migrate", "undo", version], &expected).await;
+    }
+
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations VALUES (9, 'from a newer version', now(), true, '\\x00', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    refused(&["serve"], "migration 9").await;
+    refused(&["migrate", "undo", "1"], "migration 9").await;
+    let status = migration_status(&database).await;
+    assert_eq!(status, [(1, true, true), (2, true, true), (9, true, false)]);
+
+    for edited in [2, 1] {
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 9")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let original: Vec<u8> =
+            sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version = $1")
+                .bind(edited)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let record = "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = $2";
+        for (checksum, broken) in [(vec![0], true), (original, false)] {
+            sqlx::query(record)
+                .bind(checksum)
+                .bind(edited)
+                .execute(&pool)
+                .await
+                .unwrap();
+            if broken {
+                let expected = format!("migration {edited}");
+                refused(&["serve"], &expected).await;
+                refused(&["migrate", "undo", "1"], &expected).await;
+            }
+        }
+    }
+}
+
+/// AC-011-2: waits the full 10 seconds, as `serve` does.
+#[tokio::test]
+async fn migration_commands_name_the_missing_database() {
+    let unreachable = "postgres://u:hidden-password@127.0.0.1:1/bot";
+    let cases = [
+        vec![],
+        vec![("DATABASE_URL", "")],
+        vec![("DATABASE_URL", "hidden-password")],
+        vec![("DATABASE_URL", unreachable)],
+    ];
+    let mut commands = tokio::task::JoinSet::new();
+    for environment in cases {
+        for arguments in [&["migrate", "status"][..], &["migrate", "undo", "1"][..]] {
+            let environment = environment.clone();
+            commands.spawn(async move { failure(arguments, &environment).await });
+        }
+    }
+    let printed = commands.join_all().await;
+    assert_eq!(printed.len(), 8);
+    for printed in printed {
+        assert!(printed.contains("DATABASE_URL"), "{printed}");
+        assert!(!printed.contains("hidden-password"), "{printed}");
+    }
+}

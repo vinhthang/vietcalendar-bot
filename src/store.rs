@@ -3,10 +3,12 @@
 //!
 //! All times come from the database clock, so replicas and restarts agree.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use serde::Serialize;
 use sqlx::Connection;
+use sqlx::migrate::{Migrate, MigrateError, Migration, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -24,11 +26,12 @@ const OPERATION_LIMIT: Duration = Duration::from_secs(5);
 /// Added to the above when a claim fails, so it is kept short.
 const UNDO_LIMIT: Duration = Duration::from_secs(2);
 const STARTUP_LIMIT: Duration = Duration::from_secs(10);
-/// Another session can hold a lock that the migrations need.
 const MIGRATION_LIMIT: Duration = Duration::from_secs(30);
 const STARTUP_RETRY: Duration = Duration::from_millis(250);
 /// Advisory lock held while the inbox or the right to write to it changes.
 const INBOX_LOCK: i64 = 7_164_928_350;
+
+static MIGRATOR: Migrator = sqlx::migrate!();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryKey {
@@ -104,6 +107,21 @@ pub struct Counts {
     pub registered: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MigrationStatus {
+    pub version: i64,
+    pub description: String,
+    pub applied: bool,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "time::serde::rfc3339::option::serialize"
+    )]
+    pub installed_on: Option<OffsetDateTime>,
+    /// `false` if a newer version of the program applied it.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub known: bool,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
@@ -114,9 +132,16 @@ impl Store {
         Self { pool }
     }
 
-    /// Waits for the database, which may still be starting, and applies the
-    /// migrations. Errors name `DATABASE_URL` but never contain its value.
+    /// Opens the database and applies the migrations.
     pub async fn connect(url: &Secret) -> Result<Self, String> {
+        let store = Self::open(url).await?;
+        store.prepare(MIGRATION_LIMIT).await?;
+        Ok(store)
+    }
+
+    /// Waits for the database, which may still be starting. Errors name
+    /// `DATABASE_URL` but never contain its value.
+    pub async fn open(url: &Secret) -> Result<Self, String> {
         let options: PgConnectOptions = url
             .expose()
             .parse()
@@ -134,20 +159,12 @@ impl Store {
                 "the database in DATABASE_URL is not reachable: {reason}"
             ));
         }
-        let store = Self::new(Self::pool_options().connect_lazy_with(options));
-        store.prepare(MIGRATION_LIMIT).await?;
-        Ok(store)
+        Ok(Self::new(Self::pool_options().connect_lazy_with(options)))
     }
 
     async fn prepare(&self, limit: Duration) -> Result<(), String> {
-        let reason = match tokio::time::timeout(limit, self.migrate()).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => error.to_string(),
-            Err(_) => "the migrations did not finish in time".to_owned(),
-        };
-        Err(format!(
-            "cannot prepare the database in DATABASE_URL: {reason}"
-        ))
+        let migrating = async { self.migrate().await.map_err(|error| error.to_string()) };
+        migrating_within(limit, "cannot prepare", migrating).await
     }
 
     /// The pool settings `serve` uses. Broken connections are replaced on demand.
@@ -157,8 +174,64 @@ impl Store {
             .acquire_timeout(Duration::from_secs(3))
     }
 
-    pub async fn migrate(&self) -> Result<(), sqlx::migrate::MigrateError> {
-        sqlx::migrate!().run(&self.pool).await
+    pub async fn migrate(&self) -> Result<(), MigrateError> {
+        MIGRATOR.run(&self.pool).await
+    }
+
+    /// Every migration, applied or not. Changes nothing.
+    pub async fn migration_status(&self) -> Result<Vec<MigrationStatus>, String> {
+        let reading = async {
+            let mut connection = self.pool.acquire().await?;
+            applied_migrations(&mut connection).await
+        };
+        let reading = async {
+            reading
+                .await
+                .map_err(|error: sqlx::Error| error.to_string())
+        };
+        let applied = migrating_within(MIGRATION_LIMIT, "cannot read", reading).await?;
+
+        let mut status: BTreeMap<i64, MigrationStatus> = up_migrations(&MIGRATOR)
+            .map(|migration| MigrationStatus {
+                version: migration.version,
+                description: migration.description.to_string(),
+                applied: false,
+                installed_on: None,
+                known: true,
+            })
+            .map(|migration| (migration.version, migration))
+            .collect();
+        for record in applied {
+            let known = status.contains_key(&record.version);
+            status.insert(
+                record.version,
+                MigrationStatus {
+                    version: record.version,
+                    description: record.description,
+                    applied: true,
+                    installed_on: Some(record.installed_on),
+                    known,
+                },
+            );
+        }
+        Ok(status.into_values().collect())
+    }
+
+    /// Undoes every migration above `target` and returns them, newest first.
+    pub async fn undo_migrations(&self, target: i64) -> Result<Vec<i64>, String> {
+        self.undo(&MIGRATOR, target).await
+    }
+
+    async fn undo(&self, migrator: &Migrator, target: i64) -> Result<Vec<i64>, String> {
+        let undoing = async {
+            // Closing the connection also gives up its lock.
+            let connection = self.pool.acquire().await;
+            let mut connection = connection.map_err(|error| error.to_string())?.detach();
+            let result = undo_locked(&mut connection, migrator, target).await;
+            let _ = connection.close().await;
+            result
+        };
+        migrating_within(MIGRATION_LIMIT, "cannot undo migrations of", undoing).await
     }
 
     pub async fn claim(
@@ -552,6 +625,94 @@ impl Store {
 }
 
 #[derive(sqlx::FromRow)]
+struct AppliedMigration {
+    version: i64,
+    description: String,
+    checksum: Vec<u8>,
+    installed_on: OffsetDateTime,
+}
+
+/// Unlike the functions of `sqlx`, this does not create the table.
+async fn applied_migrations(
+    connection: &mut PgConnection,
+) -> Result<Vec<AppliedMigration>, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(&mut *connection)
+        .await?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT version, description, checksum, installed_on FROM _sqlx_migrations \
+         ORDER BY version",
+    )
+    .fetch_all(connection)
+    .await
+}
+
+/// Every migration once, without the undo scripts.
+fn up_migrations(migrator: &Migrator) -> impl Iterator<Item = &Migration> {
+    migrator
+        .iter()
+        .filter(|migration| !migration.migration_type.is_down_migration())
+}
+
+/// Checks everything before the first change. `Migrator::undo` alone would
+/// accept an edited migration and skip one without an undo script.
+async fn undo_locked(
+    connection: &mut PgConnection,
+    migrator: &Migrator,
+    target: i64,
+) -> Result<Vec<i64>, String> {
+    if !migrator.version_exists(target) {
+        return Err(format!("migration {target} does not exist"));
+    }
+    connection.lock().await.map_err(|error| error.to_string())?;
+    let applied = applied_migrations(connection).await;
+    let applied = applied.map_err(|error| error.to_string())?;
+    for record in &applied {
+        let version = record.version;
+        let known = up_migrations(migrator).find(|migration| migration.version == version);
+        let Some(known) = known else {
+            return Err(MigrateError::VersionMissing(version).to_string());
+        };
+        if *known.checksum != *record.checksum {
+            return Err(MigrateError::VersionMismatch(version).to_string());
+        }
+    }
+    let mut undone: Vec<i64> = applied
+        .into_iter()
+        .map(|record| record.version)
+        .filter(|version| *version > target)
+        .collect();
+    undone.reverse();
+    for version in &undone {
+        let has_script = migrator.iter().any(|migration| {
+            migration.version == *version && migration.migration_type.is_down_migration()
+        });
+        if !has_script {
+            return Err(format!("migration {version} has no undo script"));
+        }
+    }
+    if !undone.is_empty() {
+        let undoing = migrator.undo(connection, target).await;
+        undoing.map_err(|error| error.to_string())?;
+    }
+    Ok(undone)
+}
+
+/// Another session can hold a lock that the work needs.
+async fn migrating_within<T>(
+    limit: Duration,
+    failure: &str,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let finished = tokio::time::timeout(limit, work).await;
+    let result = finished.unwrap_or_else(|_| Err("it did not finish in time".into()));
+    result.map_err(|reason| format!("{failure} the database in DATABASE_URL: {reason}"))
+}
+
+#[derive(sqlx::FromRow)]
 struct Row {
     status: String,
     expired: bool,
@@ -623,6 +784,8 @@ async fn bounded<T>(
 
 #[cfg(test)]
 mod tests {
+    use sqlx::SqlSafeStr;
+    use sqlx::migrate::MigrationType;
     use time::macros::datetime;
 
     use super::*;
@@ -1336,5 +1499,172 @@ mod tests {
             let expected: Vec<_> = (1..=101).filter(|id| *id != evicted).collect();
             assert_eq!(inbox_ids(&store).await, expected, "{name}");
         }
+    }
+
+    // ---- Migrations ----
+
+    fn migration(version: i64, kind: MigrationType, sql: &'static str) -> Migration {
+        Migration::new(version, "test".into(), kind, sql.into_sql_str(), false)
+    }
+
+    /// Everything the migrations define, except the record of them.
+    async fn schema(pool: &PgPool) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT format('%s.%s %s %s %s', table_name, column_name, data_type, is_nullable, \
+               column_default) AS line \
+             FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name <> '_sqlx_migrations' \
+             UNION ALL SELECT format('%s %s', conrelid::regclass, pg_get_constraintdef(oid)) \
+             FROM pg_constraint \
+             WHERE connamespace = 'public'::regnamespace \
+               AND conrelid <> '_sqlx_migrations'::regclass \
+             UNION ALL SELECT indexdef FROM pg_indexes \
+             WHERE schemaname = 'public' AND tablename <> '_sqlx_migrations' \
+             ORDER BY line",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn recorded(pool: &PgPool) -> Vec<i64> {
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+    }
+
+    /// AC-011-2: a deployed database refuses a program whose migrations were
+    /// edited. Add new ones here, and never change a line of a released one.
+    #[test]
+    fn released_migrations_are_unchanged() {
+        let released = [
+            (
+                1,
+                "e98499d632dd33edcfc40aa28e32991aa1bf70a5f041d421a5767101b4d5226a4de76b985caf8fa6c9d3332cdbecf566",
+            ),
+            (
+                2,
+                "22d3ba33c8aed249db6bbc54d35e8e3170d7f4b0609c85085092be56763ee72044ba0dfa147d28c7348ee8c53490a40d",
+            ),
+        ];
+        let actual: Vec<_> = MIGRATOR
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| {
+                let bytes = migration.checksum.iter();
+                let checksum: String = bytes.map(|byte| format!("{byte:02x}")).collect();
+                (migration.version, checksum)
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            released.map(|(version, checksum)| (version, checksum.to_owned()))
+        );
+    }
+
+    /// AC-011-1
+    #[sqlx::test(migrations = false)]
+    async fn every_undo_script_restores_the_schema_before_it(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        let mut undone = 0;
+        let mut previous = 0;
+        for up in MIGRATOR.iter() {
+            if up.migration_type.is_down_migration() {
+                continue;
+            }
+            if up.migration_type == MigrationType::ReversibleUp {
+                let before = schema(&pool).await;
+                MIGRATOR.run_to(up.version, &pool).await.unwrap();
+                assert_ne!(schema(&pool).await, before, "{}", up.version);
+                let result = store.undo_migrations(previous).await;
+                assert_eq!(result, Ok(vec![up.version]));
+                assert_eq!(schema(&pool).await, before, "{}", up.version);
+                undone += 1;
+            }
+            MIGRATOR.run_to(up.version, &pool).await.unwrap();
+            previous = up.version;
+        }
+        assert!(undone > 0);
+    }
+
+    /// AC-011-1
+    #[sqlx::test(migrations = false)]
+    async fn undo_goes_back_newest_first(pool: PgPool) {
+        // The scripts work only in this order.
+        let migrator = Migrator::with_migrations(vec![
+            migration(
+                1,
+                MigrationType::Simple,
+                "CREATE TABLE a (id int PRIMARY KEY)",
+            ),
+            migration(
+                2,
+                MigrationType::ReversibleUp,
+                "CREATE TABLE b (id int REFERENCES a)",
+            ),
+            migration(2, MigrationType::ReversibleDown, "DROP TABLE b"),
+            migration(
+                3,
+                MigrationType::ReversibleUp,
+                "CREATE VIEW c AS SELECT id FROM b",
+            ),
+            migration(3, MigrationType::ReversibleDown, "DROP VIEW c"),
+        ]);
+        let store = Store::new(pool.clone());
+        // Nothing is applied yet, so there is nothing to undo.
+        assert_eq!(store.undo(&migrator, 1).await, Ok(vec![]));
+        migrator.run(&pool).await.unwrap();
+        assert_eq!(store.undo(&migrator, 3).await, Ok(vec![]));
+        assert_eq!(store.undo(&migrator, 1).await, Ok(vec![3, 2]));
+        assert_eq!(recorded(&pool).await, [1]);
+        assert_eq!(store.undo(&migrator, 1).await, Ok(vec![]));
+        migrator.run(&pool).await.unwrap();
+        assert_eq!(recorded(&pool).await, [1, 2, 3]);
+    }
+
+    /// AC-011-2
+    #[sqlx::test(migrations = false)]
+    async fn an_undo_that_cannot_finish_changes_nothing(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        let migrator = Migrator::with_migrations(vec![
+            migration(1, MigrationType::Simple, "CREATE TABLE a (id int)"),
+            migration(2, MigrationType::Simple, "CREATE TABLE b (id int)"),
+            migration(3, MigrationType::ReversibleUp, "CREATE TABLE c (id int)"),
+            migration(
+                3,
+                MigrationType::ReversibleDown,
+                "DROP TABLE c; SELECT 1 / 0",
+            ),
+        ]);
+        migrator.run(&pool).await.unwrap();
+        let before = schema(&pool).await;
+        for (target, mentions) in [
+            (1, "migration 2 has no undo script"),
+            (2, "division by zero"),
+            (0, "migration 0 does not exist"),
+            (4, "migration 4 does not exist"),
+        ] {
+            let error = store.undo(&migrator, target).await.unwrap_err();
+            assert!(error.contains(mentions), "{error}");
+            assert_eq!(schema(&pool).await, before);
+            assert_eq!(recorded(&pool).await, [1, 2, 3]);
+        }
+    }
+
+    /// AC-011-2
+    #[sqlx::test(migrations = false)]
+    async fn a_failing_migration_leaves_nothing_behind(pool: PgPool) {
+        let migrator = Migrator::with_migrations(vec![
+            migration(1, MigrationType::Simple, "CREATE TABLE a (id int)"),
+            migration(
+                2,
+                MigrationType::Simple,
+                "CREATE TABLE b (id int); SELECT 1 / 0",
+            ),
+        ]);
+        assert!(migrator.run(&pool).await.is_err());
+        assert_eq!(recorded(&pool).await, [1]);
+        assert!(!schema(&pool).await.iter().any(|line| line.starts_with('b')));
     }
 }
