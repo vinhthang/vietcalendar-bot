@@ -24,14 +24,15 @@ Before modifying HTTP routes, MCP tool schemas, webhook contracts, or state pers
 2. **Pre-BotFather `DryRun` Bootstrap:**
    - The service must start and pass all local MCP/REST checks when `TELEGRAM_BOT_TOKEN` is unset (defaulting to `DryRun` mode unless `DRY_RUN=false` is explicitly enforced).
    - Never require live Telegram credentials in unit or integration tests; inject a local mock HTTP server.
+   - Storage tests need a disposable local PostgreSQL 18. Never point `DATABASE_URL` at the cluster database when running tests, because `#[sqlx::test]` creates and drops databases.
 
 3. **Axum HTTP Error Discipline:**
    - Never return `Result<Json<T>, String>` from Axum handlers.
-   - Map all errors through `AppError` into explicit HTTP status codes (`400`, `401`, `403`, `409`, `502`) with JSON `{ "error": "..." }` payloads.
+   - Map all errors through `AppError` into explicit HTTP status codes (`400`, `401`, `403`, `404`, `409`, `502`, `503`, `504`) with JSON `{ "error": "<code>", "message": "<detail>" }` payloads (`401` carries only `error`).
 
 4. **Timezone & Safety Boundaries:**
    - Anchor default calendar day lookups (`/today`) to Vietnam Indochina Time (`UTC+7`).
-   - Enforce `TELEGRAM_ALLOWED_CHAT_IDS` on all outbound sends and inbound inbox writes, constant-time Bearer token comparison on HTTP `/mcp*` and `/api/v1/*`, and `X-Telegram-Bot-Api-Secret-Token` verification on `POST /telegram/webhook`.
+   - Enforce `TELEGRAM_ALLOWED_CHAT_IDS` on all outbound sends and inbound inbox writes, constant-time Bearer token comparison on HTTP `/mcp` and `/api/v1/*`, and `X-Telegram-Bot-Api-Secret-Token` verification on `POST /telegram/webhook`.
 
 5. **Simple Rust (`@matklad` Minimalism):**
    - Prefer concrete `struct`s and closed `enum`s with exhaustive `match` over `Arc<dyn Trait>` indirection.

@@ -4,59 +4,115 @@ Governing specification: [spec.md](./spec.md)
 
 ## Planned checks
 
+Automated checks use a mock Telegram server that counts requests, a mock VietCalendar server, and a disposable PostgreSQL 18. None uses the cluster or a real bot token. They run on `oracle10`, where the PostgreSQL container has no published port.
+
 ### AC-001-1 (REQ-001)
 
-- Method: Integration tests in `tests/integration_test.rs` exercising JSON-RPC 2.0 `initialize`, `ping`, `tools/list`, and `tools/call` (`get_bot_status`, `send_message`, `get_delivery_status`, `list_inbox`, `ack_inbox`) across in-process `stdio` framing, `POST /mcp`, and `GET /mcp/sse` + `POST /mcp/message`, plus parity checks against `/api/v1/*`, `GET /health`, and `/api-docs/openapi.json`.
-- Expected outcome: Both MCP transports and REST routes return matching `200 OK` / JSON-RPC result payloads and valid OpenAPI 3.0 tool/route schemas.
-- Execution: Not run.
+- Method: In `tests/integration_test.rs` and `tests/cli_test.rs`, call `tools/list` and each tool over `POST /mcp` and `stdio`, once with `2026-07-28` metadata and once after `initialize` with each of `2025-03-26`, `2025-06-18`, and `2025-11-25`. Compare each result with the matching REST response, and compare the paths in `/api-docs/openapi.json` with the registered `/api/v1/*` routes.
+- Expected outcome: Exactly five tools, equal JSON bodies on every path, and an OpenAPI `3.1.0` document that covers every route.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-001-2 (REQ-001)
 
-- Method: Integration tests in `tests/integration_test.rs` sending requests without `Authorization` and with wrong-length / single-bit-flipped Bearer tokens to `/mcp`, `/mcp/sse`, `/mcp/message`, and `/api/v1/messages`, while verifying `GET /health` remains accessible.
-- Expected outcome: Every unauthenticated or mismatched protected route returns `401 Unauthorized` with `{ "error": "unauthorized" }` and records zero state mutations or mock Telegram hits.
-- Execution: Not run.
+- Method: Call `/mcp` and every `/api/v1/*` route with no token, an empty Bearer value, a token of another length, and one with a single changed character. Start `serve` with `MCP_AUTH_TOKEN` unset and empty.
+- Expected outcome: `401` with `{ "error": "unauthorized" }`, unchanged tables, and zero Telegram requests; both startups exit non-zero naming `MCP_AUTH_TOKEN`.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-001-3 (REQ-001)
+
+- Method: With a valid token, call `/mcp` with a loopback `Host`, a `Host` in `PUBLIC_HOSTS`, an unlisted `Host`, any `Origin`, and protocol version `1900-01-01`.
+- Expected outcome: The first two succeed, the next two return `403`, and the last returns a JSON-RPC error listing the supported versions.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-001-4 (REQ-001)
+
+- Method: Run `vietcalendar-bot mcp` with `DATABASE_URL` unset (`INV-5`), and call a tool with the service stopped, with a wrong token, and then with the service running and a correct token.
+- Expected outcome: `service_unavailable` and `unauthorized` tool errors without the process exiting; the last call succeeds.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-002-1 (REQ-002)
 
-- Method: Unit and integration tests in `src/config.rs`, `src/telegram.rs`, and `tests/integration_test.rs` booting with `TELEGRAM_BOT_TOKEN` unset (`INV-4`) to invoke `get_bot_status` and `send_message`, plus CLI handler tests against a local mock Telegram HTTP server for `check` (`getMe`) and `webhook set|info|delete`.
-- Expected outcome: Unconfigured startup enters `mode: "dry_run"`, returns rendered message previews with synthetic IDs and zero outbound Telegram HTTP calls (`INV-4`), and CLI onboarding commands succeed against the mock Telegram API when a token is provided.
-- Execution: Not run.
+- Method: Resolve the mode for every combination of token and `DRY_RUN` in `src/config.rs`. In `dry_run`, with and without a token, call `get_bot_status` and `send_message` (`INV-4`).
+- Expected outcome: The documented mode for each combination, `telegram_configured` matching the token, `dry_run_preview` with `message_id: -1`, and zero Telegram requests.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-002-2 (REQ-002)
 
-- Method: Unit and CLI tests in `src/config.rs` and `tests/integration_test.rs` invoking startup with `DRY_RUN=false` and running `check` and `webhook set` with `TELEGRAM_BOT_TOKEN` unset or empty.
-- Expected outcome: Each invocation fails fast with a non-zero exit / typed `ConfigError` explicitly naming `TELEGRAM_BOT_TOKEN` and `docs/botfather_setup.md` without panicking.
-- Execution: Not run.
+- Method: With the token unset and then empty, run `serve` with `DRY_RUN=false`, `check`, and each `webhook` subcommand.
+- Expected outcome: Every run exits non-zero without a panic, naming `TELEGRAM_BOT_TOKEN` and `docs/botfather_setup.md`.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-002-3 (REQ-002)
+
+- Method: With a token and `DRY_RUN=true`, run `check` and each `webhook` subcommand against the mock Telegram server and inspect the received requests.
+- Expected outcome: One request to the documented method each; `setWebhook` carries the URL, the secret, and `allowed_updates: ["message"]`.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-002-4 (REQ-002)
+
+- Method: Run `webhook set` with an `http://` URL, and with a secret that is unset, empty, 257 characters long, and contains a space.
+- Expected outcome: Every run exits non-zero naming the invalid input, with zero Telegram requests.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-003-1 (REQ-003)
 
-- Method: Unit and integration tests in `src/formatter.rs`, `src/state.rs`, and `tests/integration_test.rs` sending HTML/card messages (`title`, `header`, `text` containing `&`, `<`, `>`, `footer`) with `idempotency_key: "daily-poem:2026-12-31"` (`force: false` twice, then `force: true`) to an allowlisted `chat_id` (`INV-1`, `INV-4`), reloading `STATE_FILE` between calls.
-- Expected outcome: First call delivers escaped HTML (`<= 4096` chars) and persists `message_id`; second call (`force: false`) returns `already_delivered` with zero new mock Telegram hits (`INV-1`); third call (`force: true`) dispatches once and updates the persisted `message_id`.
-- Execution: Not run.
+- Method: Send with a key, repeat it with different text, then repeat with `force: true` (`INV-1`). Send `&`, `<`, and `>` in every field in both formats.
+- Expected outcome: `delivered`, then `already_delivered` with the same `message_id` and no new request, then a new `message_id`. Every field is escaped except `text` in `html` format.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-003-2 (REQ-003)
 
-- Method: Unit and concurrency tests in `src/formatter.rs`, `src/state.rs`, and `tests/integration_test.rs` testing unallowlisted `chat_id` (`INV-4`), empty and `4097`-char messages, two concurrent `send_message` tasks sharing `(chat_id, idempotency_key)` against a delayed mock Telegram endpoint (`INV-1`), upstream `500` failure rollback, and simulated crash reload discarding `Sending` state (`INV-2`).
-- Expected outcome: Rejections return `403`, `400`, `409`, and `502` respectively; concurrent duplicate callers never trigger two upstream sends (`INV-1`); failed or crashed sends leave zero phantom `Delivered` entries (`INV-2`).
-- Execution: Not run.
+- Method: Send with no chat configured, to a chat outside the list (`INV-4`), and with empty, 4096-character, and 4097-character text. Start two sends with one key against a delayed mock, the second with and without `force` (`INV-1`).
+- Expected outcome: `400`, `403`, `400`, success, and `400`; the second concurrent send gets `409` `delivery_in_progress`; the mock receives one request per accepted send.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-003-3 (REQ-003)
+
+- Method: Make the mock answer `400` and `429` with `retry_after`, then refuse connections, for a new key and for a forced send over a delivered key (`INV-2`). Retry each after the mock recovers.
+- Expected outcome: `502` with the documented code and `retry_after`; the new key returns to `not_found` and its retry sends; the delivered key keeps its old `message_id`.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-003-4 (REQ-003)
+
+- Method: Make the mock time out, drop the connection after reading the request, and answer `500`; make the database fail after Telegram accepts; and stop the process between claim and result, then age the claim past 60 seconds. After each, read the status and repeat with `force: false` and `force: true` (`INV-1`, `INV-2`). Also finish a send whose claim was already replaced by a forced one.
+- Expected outcome: Waiting callers get `504`, the status is `unknown`, `force: false` gets `409` with no new request, and `force: true` sends once. The replaced claim changes nothing.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-003-5 (REQ-003)
+
+- Method: Send a key in `dry_run`, restart in `live` on the same database, and send it again.
+- Expected outcome: The second call makes one Telegram request and returns `delivered`.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-004-1 (REQ-004)
 
-- Method: Integration tests in `tests/integration_test.rs` posting signed `X-Telegram-Bot-Api-Secret-Token` updates to `POST /telegram/webhook` for `/start`, `/today` (backed by a mock `VIETCALENDAR_URL` returning a 30-day lunar February `LunarDate` and holiday flag), and user text messages followed by `list_inbox` and `ack_inbox` (`INV-3`, `INV-4`).
-- Expected outcome: `/today` decodes `LunarDate` without panic and replies with escaped `UTC+7` solar/lunar details; allowlisted user messages appear in `list_inbox` and mark acknowledged on `ack_inbox`.
-- Execution: Not run.
+- Method: Post `/start`, `/today`, and `/today@name` updates with a mock calendar result for an ordinary day, a leap month, and lunar February 30.
+- Expected outcome: Replies contain the solar date, lunar date, leap-month status, and holiday status from the mock, HTML-escaped.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-004-2 (REQ-004)
 
-- Method: Unit and integration tests in `src/state.rs` and `tests/integration_test.rs` testing missing/invalid `X-Telegram-Bot-Api-Secret-Token`, duplicate `update_id` replay (`INV-3`), unallowlisted `chat_id` webhook delivery (`INV-4`), `101` sequential inbox messages (`MAX_INBOX_SIZE = 100`, `INV-3`), and mock `VIETCALENDAR_URL` `503`/timeout on `/today`.
-- Expected outcome: Bad webhook secrets return `401 Unauthorized`; duplicate `update_id`s and unallowlisted chats return `200 OK` with zero side effects; item `101` evicts the oldest entry leaving `100` items; upstream `/today` failure returns `200 OK` with a graceful fallback reply.
-- Execution: Not run.
+- Method: Post with a missing, wrong, and empty secret header, and with the server secret unset. Then post a repeated `update_id` in sequence and concurrently (`INV-3`), an update from a chat outside the list (`INV-4`), a photo, an edited message, and a JSON body that is not an update.
+- Expected outcome: `401` for the first group; `200` for the rest, with one effect per `update_id` and none for ignored updates.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-004-3 (REQ-004)
+
+- Method: Store messages, list and acknowledge them twice, acknowledge an unknown ID, and list with limits 0, 1, 100, and 101. Fill the inbox to 100 with and without acknowledged entries, then add one, then add several concurrently (`INV-3`).
+- Expected outcome: Oldest-first items with every documented field, `404` for the unknown ID, `400` for limits 0 and 101, the documented eviction order, and never more than 100 rows.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-004-4 (REQ-004)
+
+- Method: Send `/today` while the mock calendar refuses connections, delays past 3 seconds, answers `503`, answers a JSON-RPC error with HTTP `200`, and returns malformed content. Then make the Telegram reply fail.
+- Expected outcome: An unavailable notice in the first five cases, a logged failure in the last, and `200` in all.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-005-1 (REQ-005)
 
-- Method: Automated manifest/dependency inspection test in `tests/integration_test.rs` reading `Cargo.toml` and `README.md` to verify zero vendor-specific `Muse AI`, `Claude Duet`, or `Gemini Agent` dependencies and presence of the generic example workflow documentation.
-- Expected outcome: `Cargo.toml` contains only vendor-neutral HTTP/MCP/serialization crates and `README.md` documents the generic `vinhthang.dev` + `send_message` example workflow.
-- Execution: Not run.
+- Method: `tests/dependency_policy.rs` compares the direct dependencies from `cargo metadata` with an explicit allowlist. Manual inspection of the `README.md` example workflow.
+- Expected outcome: No dependency outside the list and no AI vendor SDK in it; the README workflow uses only documented operations.
+- Execution: [Run 1](#run-1--2026-12-31)
 
 ### AC-005-2 (REQ-005)
 
@@ -64,9 +120,59 @@ Governing specification: [spec.md](./spec.md)
 - Expected outcome: Deferred until owner selects `Muse AI`, `Claude Duet`, or `Gemini Agent` and defines any required outbound connector contract.
 - Execution: Blocked pending REQ-005 [PROVISIONAL] resolution.
 
+### AC-006-1 (REQ-006)
+
+- Method: Build the image natively on `arm10` with `podman build`, limited to 2 CPUs and 4 GB, and inspect its architecture and user. Start it against an empty PostgreSQL 18, create a delivery, a processed update, and an inbox entry, then replace the container and read them back (`INV-5`). Inspect the pod example in `docs/deployment.md`.
+- Expected outcome: The image architecture is `arm64`, the user is not root, the example sets `kubernetes.io/arch: arm64`, migrations run once, and every record is still present.
+- Execution: [Run 2](#run-2--2026-12-31)
+
+### AC-006-2 (REQ-006)
+
+- Method: Start `serve` with `DATABASE_URL` unset, empty, and naming an unreachable host with a recognizable password.
+- Expected outcome: Non-zero exit within 15 seconds, output that names `DATABASE_URL`, and no occurrence of the password.
+- Execution: [Run 1](#run-1--2026-12-31)
+
+### AC-006-3 (REQ-006)
+
+- Method: Stop PostgreSQL while `serve` runs, call each operation, the webhook, and `GET /health`, then start it again and repeat a send and the webhook delivery.
+- Expected outcome: `503` `storage_unavailable` with zero Telegram requests for keyed sends, `503` from the webhook, and `200` from `/health`; both succeed after recovery without restarting `serve`.
+- Execution: [Run 1](#run-1--2026-12-31)
+
 ## Execution evidence
 
-No checks have been executed.
+### Run 1 — 2026-12-31
+
+- Checked: REQ-001..REQ-004, AC-005-1, AC-006-2, AC-006-3 (uncommitted tree on `efec463`; Rust 1.101 and PostgreSQL 18 containers on `oracle10`)
+- Commands:
+  - `cargo test --no-fail-fast` (exit code: `0`)
+  - `cargo clippy --all-targets -- -D warnings` (exit code: `0`)
+  - `N/A — manual inspection` of the `README.md` example workflow
+- Output excerpt:
+  ```text
+  test result: ok. 60 passed; 0 failed; 0 ignored   (unit)
+  test result: ok. 9 passed; 0 failed; 0 ignored    (tests/cli_test.rs)
+  test result: ok. 2 passed; 0 failed; 0 ignored    (tests/dependency_policy.rs)
+  test result: ok. 26 passed; 0 failed; 0 ignored   (tests/integration_test.rs)
+  ```
+- Result: AC-001-1..AC-001-4 `PASS`, AC-002-1..AC-002-4 `PASS`, AC-003-1..AC-003-5 `PASS`, AC-004-1..AC-004-4 `PASS`, AC-005-1 `PASS`, AC-006-2 `PASS`, AC-006-3 `PASS`.
+- Mutation testing (`cargo mutants`, slow timeout tests skipped): 227 mutants, 157 caught, 66 unviable, 4 missed. After adding assertions, a rerun filtered to those functions caught all 8 matching mutants.
+
+### Run 2 — 2026-12-31
+
+- Checked: REQ-006 / AC-006-1 (image built on `arm10`; only test code changed afterwards)
+- Commands:
+  - `podman build --cpu-period 100000 --cpu-quota 200000 --memory 4g -t localhost/vietcalendar-bot:0.1.0 .` (exit code: `0`)
+  - `bash persist.sh`: run the image in `dry_run` against an empty PostgreSQL 18, create a delivery, a processed update and an inbox entry, replace the container and read them back (exit code: `0`)
+  - `N/A — manual inspection` of the `arm64` node selector in `docs/deployment.md`
+- Output excerpt:
+  ```text
+  arch=arm64 user=65532
+  "status":"dry_run_preview"
+  "status":"already_delivered"   (after the container was replaced)
+  total_buffered=1, processed update 5 present, one applied migration
+  ```
+- Result: AC-006-1 `PASS`.
+- A separate live smoke test printed 29 of 29 checks as passing against real Telegram and the live calendar; see [the report](../../live-test-report.md). Its exit status was not captured, so it is not the pass record for any criterion.
 
 ## Real-world observations
 

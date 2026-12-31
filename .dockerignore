@@ -1,0 +1,6 @@
+# Only what the build needs, so that local secrets can never enter the image.
+*
+!Cargo.toml
+!Cargo.lock
+!migrations
+!src

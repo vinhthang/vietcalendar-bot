@@ -1,0 +1,516 @@
+//! Runs the built binary as its users do.
+
+mod common;
+
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{AUTH, LEGACY, MODERN, MockTelegram, Reply, eventually, mcp_body, text_update};
+use serde_json::{Value, json};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{ConnectOptions, PgPool};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Semaphore;
+
+const KEY: &str = "daily-poem:2026-12-31";
+
+/// The binary with only the given environment. Empty values are passed as is.
+fn bot(arguments: &[&str], environment: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vietcalendar-bot"));
+    command
+        .args(arguments)
+        .env_clear()
+        .envs(environment.iter().copied())
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+
+async fn run(arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+    let output = bot(arguments, environment).output();
+    tokio::time::timeout(Duration::from_secs(15), output)
+        .await
+        .expect("the command finishes within 15 seconds")
+        .unwrap()
+}
+
+/// Asserts a clean failure and returns what it printed.
+async fn failure(arguments: &[&str], environment: &[(&str, &str)]) -> String {
+    let output = run(arguments, environment).await;
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(1), "{arguments:?} {printed}");
+    assert!(!printed.contains("panicked"), "{printed}");
+    printed
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+struct Server {
+    url: String,
+    child: Child,
+    http: reqwest::Client,
+}
+
+impl Server {
+    async fn start(port: u16, database: &str, telegram: &str) -> Self {
+        let child = bot(
+            &[],
+            &[
+                ("DATABASE_URL", database),
+                ("MCP_AUTH_TOKEN", AUTH),
+                ("PORT", &port.to_string()),
+                ("TELEGRAM_API_URL", telegram),
+                ("TELEGRAM_BOT_TOKEN", "1:test"),
+                ("TELEGRAM_ALLOWED_CHAT_IDS", "42"),
+                ("TELEGRAM_CHAT_ID", "42"),
+                ("TELEGRAM_WEBHOOK_SECRET", common::HOOK_SECRET),
+            ],
+        )
+        .spawn()
+        .unwrap();
+        let server = Self {
+            url: format!("http://127.0.0.1:{port}"),
+            child,
+            http: reqwest::Client::new(),
+        };
+        eventually("the server is healthy", async || {
+            let health = server.http.get(format!("{}/health", server.url)).send();
+            health.await.is_ok_and(|response| response.status() == 200)
+        })
+        .await;
+        server
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let request = self.http.get(format!("{}/api/v1{path}", self.url));
+        let response = request.bearer_auth(AUTH).send().await.unwrap();
+        response.json().await.unwrap()
+    }
+
+    fn send(
+        &self,
+        body: Value,
+    ) -> impl Future<Output = reqwest::Result<reqwest::Response>> + 'static {
+        self.http
+            .post(format!("{}/api/v1/messages", self.url))
+            .bearer_auth(AUTH)
+            .json(&body)
+            .send()
+    }
+
+    async fn signal(&self, signal: &str) {
+        let pid = self.child.id().expect("the server is running");
+        let status = Command::new("sh")
+            .args(["-c", &format!("kill -{signal} {pid}")])
+            .status()
+            .await;
+        assert!(status.unwrap().success());
+    }
+}
+
+/// An MCP client on the standard streams of `vietcalendar-bot mcp`.
+struct StdioClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: Lines<BufReader<ChildStdout>>,
+    version: &'static str,
+}
+
+impl StdioClient {
+    async fn start(version: &'static str, url: &str, token: &str) -> Self {
+        // DATABASE_URL is absent: this process must never need it (INV-5).
+        let mut child = bot(&["mcp"], &[("BOT_URL", url), ("MCP_AUTH_TOKEN", token)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut client = Self {
+            stdin: child.stdin.take().unwrap(),
+            stdout: BufReader::new(child.stdout.take().unwrap()).lines(),
+            child,
+            version,
+        };
+        if version != MODERN {
+            let params = json!({
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" }
+            });
+            let reply = client.request("initialize", params).await;
+            assert_eq!(reply["result"]["protocolVersion"], version, "{reply}");
+            let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+            client.write(&ready).await;
+        }
+        client
+    }
+
+    async fn write(&mut self, message: &Value) {
+        let line = format!("{message}\n");
+        self.stdin.write_all(line.as_bytes()).await.unwrap();
+        self.stdin.flush().await.unwrap();
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let body = mcp_body(self.version, method, params);
+        self.write(&body).await;
+        let line = tokio::time::timeout(Duration::from_secs(10), self.stdout.next_line())
+            .await
+            .expect("an answer arrives within 10 seconds")
+            .unwrap()
+            .expect("the process is still running");
+        serde_json::from_str(&line).expect("standard output carries only JSON-RPC")
+    }
+
+    async fn call(&mut self, tool: &str, arguments: Value) -> (bool, Value) {
+        let params = json!({ "name": tool, "arguments": arguments });
+        let reply = self.request("tools/call", params).await;
+        let result = &reply["result"];
+        let failed = result["isError"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{reply}"));
+        (failed, result["structuredContent"].clone())
+    }
+}
+
+/// AC-001-2, AC-002-2, AC-006-2
+#[tokio::test]
+async fn serve_names_the_missing_setting() {
+    let auth = ("MCP_AUTH_TOKEN", AUTH);
+    let database = (
+        "DATABASE_URL",
+        "postgres://u:hidden-password@127.0.0.1:1/bot",
+    );
+    for (environment, expected) in [
+        (vec![database], "MCP_AUTH_TOKEN"),
+        (vec![database, ("MCP_AUTH_TOKEN", "")], "MCP_AUTH_TOKEN"),
+        (vec![auth], "DATABASE_URL"),
+        (vec![auth, ("DATABASE_URL", "")], "DATABASE_URL"),
+        (
+            vec![auth, ("DATABASE_URL", "hidden-password")],
+            "DATABASE_URL",
+        ),
+        (
+            vec![auth, database, ("DRY_RUN", "false")],
+            "docs/botfather_setup.md",
+        ),
+        (
+            vec![
+                auth,
+                database,
+                ("DRY_RUN", "false"),
+                ("TELEGRAM_BOT_TOKEN", ""),
+            ],
+            "TELEGRAM_BOT_TOKEN",
+        ),
+    ] {
+        for arguments in [&[][..], &["serve"][..]] {
+            let printed = failure(arguments, &environment).await;
+            assert!(printed.contains(expected), "{expected}: {printed}");
+            assert!(!printed.contains("hidden-password"), "{printed}");
+        }
+    }
+}
+
+/// AC-006-2: waits the full 10 seconds, since the database may be starting.
+#[tokio::test]
+async fn serve_gives_up_on_an_unreachable_database() {
+    let environment = [
+        ("MCP_AUTH_TOKEN", AUTH),
+        (
+            "DATABASE_URL",
+            "postgres://u:hidden-password@127.0.0.1:1/bot",
+        ),
+    ];
+    let started = Instant::now();
+    let printed = failure(&["serve"], &environment).await;
+    assert!(started.elapsed() >= Duration::from_secs(9));
+    assert!(printed.contains("DATABASE_URL"), "{printed}");
+    assert!(printed.contains("refused"), "the cause is shown: {printed}");
+    assert!(!printed.contains("hidden-password"), "{printed}");
+}
+
+/// AC-002-2
+#[tokio::test]
+async fn telegram_commands_need_a_token() {
+    let hook = "https://bot.example.com/telegram/webhook";
+    for arguments in [
+        &["check"][..],
+        &["webhook", "set", hook][..],
+        &["webhook", "info"][..],
+        &["webhook", "delete"][..],
+    ] {
+        for environment in [&[][..], &[("TELEGRAM_BOT_TOKEN", "")][..]] {
+            let printed = failure(arguments, environment).await;
+            assert!(printed.contains("TELEGRAM_BOT_TOKEN"), "{printed}");
+            assert!(printed.contains("docs/botfather_setup.md"), "{printed}");
+        }
+    }
+}
+
+/// AC-002-3
+#[tokio::test]
+async fn telegram_commands_ignore_dry_run() {
+    let telegram = MockTelegram::start().await;
+    let environment = [
+        ("DRY_RUN", "true"),
+        ("TELEGRAM_API_URL", telegram.url.as_str()),
+        ("TELEGRAM_BOT_TOKEN", "1:hidden-token"),
+        ("TELEGRAM_WEBHOOK_SECRET", "hidden_secret-1"),
+    ];
+    let hook = "https://bot.example.com/telegram/webhook";
+    let set_body = json!({
+        "url": hook,
+        "secret_token": "hidden_secret-1",
+        "allowed_updates": ["message"]
+    });
+    for (arguments, method, body) in [
+        (&["check"][..], "getMe", json!({})),
+        (&["webhook", "set", hook][..], "setWebhook", set_body),
+        (&["webhook", "info"][..], "getWebhookInfo", json!({})),
+        (&["webhook", "delete"][..], "deleteWebhook", json!({})),
+    ] {
+        let before = telegram.count();
+        let output = run(arguments, &environment).await;
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{arguments:?} {:?}", output.stderr);
+        assert!(
+            printed.contains("message_id"),
+            "prints the result: {printed}"
+        );
+        assert!(!printed.contains("hidden"), "{printed}");
+        assert_eq!(telegram.count(), before + 1);
+        assert_eq!(
+            telegram.requests().pop().unwrap(),
+            (method.to_owned(), body)
+        );
+    }
+
+    let unauthorized = json!({ "ok": false, "description": "Unauthorized" });
+    telegram.reply_with(Reply::Answer(401, unauthorized));
+    let printed = failure(&["check"], &environment).await;
+    assert!(printed.contains("Unauthorized"), "{printed}");
+    assert!(!printed.contains("hidden"), "{printed}");
+}
+
+/// AC-002-4
+#[tokio::test]
+async fn webhook_set_checks_its_input_first() {
+    let telegram = MockTelegram::start().await;
+    let https = "https://bot.example.com/telegram/webhook";
+    let long = "a".repeat(257);
+    for (url, secret, expected) in [
+        (
+            "http://bot.example.com/telegram/webhook",
+            Some("ok"),
+            "webhook URL",
+        ),
+        (https, None, "TELEGRAM_WEBHOOK_SECRET"),
+        (https, Some(""), "TELEGRAM_WEBHOOK_SECRET"),
+        (https, Some(long.as_str()), "TELEGRAM_WEBHOOK_SECRET"),
+        (https, Some("two words"), "TELEGRAM_WEBHOOK_SECRET"),
+    ] {
+        let mut environment = vec![
+            ("TELEGRAM_API_URL", telegram.url.as_str()),
+            ("TELEGRAM_BOT_TOKEN", "1:test"),
+        ];
+        environment.extend(secret.map(|secret| ("TELEGRAM_WEBHOOK_SECRET", secret)));
+        let printed = failure(&["webhook", "set", url], &environment).await;
+        assert!(printed.contains(expected), "{printed}");
+    }
+    assert_eq!(telegram.count(), 0);
+}
+
+/// AC-001-1, AC-006-1
+#[sqlx::test(migrations = false)]
+async fn stdio_returns_the_same_bodies_as_rest(_: PgPoolOptions, options: PgConnectOptions) {
+    let telegram = MockTelegram::start().await;
+    let database = options.to_url_lossy().to_string();
+    let server = Server::start(free_port(), &database, &telegram.url).await;
+    for (update_id, text) in [(1, "hello"), (2, "again")] {
+        let hook = server
+            .http
+            .post(format!("{}/telegram/webhook", server.url))
+            .header("X-Telegram-Bot-Api-Secret-Token", common::HOOK_SECRET)
+            .json(&text_update(update_id, 42, text));
+        assert_eq!(hook.send().await.unwrap().status(), 200);
+    }
+    let odd_key = "a/b c?d=%2F#ệ";
+    let sent = server.send(json!({ "text": "x", "idempotency_key": odd_key }));
+    assert_eq!(sent.await.unwrap().status(), 200);
+
+    for version in LEGACY.into_iter().chain([MODERN]) {
+        let mut client = StdioClient::start(version, &server.url, AUTH).await;
+        let reply = client.request("tools/list", json!({})).await;
+        assert_eq!(
+            reply["result"]["tools"].as_array().unwrap().len(),
+            5,
+            "{reply}"
+        );
+
+        let status = client.call("get_bot_status", json!({})).await;
+        assert_eq!(status, (false, server.get("/status").await));
+        let inbox = client
+            .call("list_inbox", json!({ "include_acked": true, "limit": 1 }))
+            .await;
+        assert_eq!(
+            inbox,
+            (false, server.get("/inbox?include_acked=true&limit=1").await)
+        );
+        assert_eq!(inbox.1["items"].as_array().unwrap().len(), 1);
+        let ack = client.call("ack_inbox", json!({ "update_id": 1 })).await;
+        assert_eq!(
+            ack,
+            (false, json!({ "update_id": 1, "acknowledged": true }))
+        );
+
+        let (failed, delivery) = client
+            .call(
+                "get_delivery_status",
+                json!({ "idempotency_key": odd_key, "chat_id": 42 }),
+            )
+            .await;
+        assert_eq!((failed, &delivery["status"]), (false, &json!("delivered")));
+        let repeated = json!({ "text": "y", "idempotency_key": odd_key });
+        let rest: Value = server
+            .send(repeated.clone())
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(client.call("send_message", repeated).await, (false, rest));
+
+        for (arguments, code) in [
+            (json!({ "text": "x", "chat_id": 999 }), "chat_not_allowed"),
+            (json!({ "text": "x", "typo": 1 }), "invalid_request"),
+        ] {
+            let rest: Value = server
+                .send(arguments.clone())
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(rest["error"], code);
+            assert_eq!(client.call("send_message", arguments).await, (true, rest));
+        }
+    }
+    assert_eq!(telegram.count(), 1);
+}
+
+/// AC-001-4, INV-5
+#[sqlx::test(migrations = false)]
+async fn stdio_survives_a_missing_service_and_a_wrong_token(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let port = free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let mut client = StdioClient::start(MODERN, &url, AUTH).await;
+    for _ in 0..2 {
+        let (failed, error) = client.call("get_bot_status", json!({})).await;
+        assert_eq!(
+            (failed, &error["error"]),
+            (true, &json!("service_unavailable"))
+        );
+    }
+
+    let database = options.to_url_lossy().to_string();
+    let server = Server::start(port, &database, "http://127.0.0.1:1").await;
+    let (failed, status) = client.call("get_bot_status", json!({})).await;
+    assert_eq!((failed, &status["mode"]), (false, &json!("live")));
+
+    let mut stranger = StdioClient::start(MODERN, &server.url, "wrong").await;
+    for _ in 0..2 {
+        let answer = stranger.call("get_bot_status", json!({})).await;
+        assert_eq!(answer, (true, json!({ "error": "unauthorized" })));
+    }
+    assert!(stranger.child.try_wait().unwrap().is_none());
+
+    // The process ends with its client.
+    drop(client.stdin);
+    let ended = tokio::time::timeout(Duration::from_secs(5), client.child.wait()).await;
+    assert!(
+        ended
+            .expect("ends when standard input closes")
+            .unwrap()
+            .success()
+    );
+}
+
+/// AC-003-4, AC-006-1, INV-2, INV-5
+#[sqlx::test(migrations = false)]
+async fn a_killed_server_leaves_an_unknown_send(_: PgPoolOptions, options: PgConnectOptions) {
+    let telegram = MockTelegram::start().await;
+    let database = options.to_url_lossy().to_string();
+    let mut server = Server::start(free_port(), &database, &telegram.url).await;
+    let earlier = json!({ "text": "x", "idempotency_key": "earlier" });
+    assert_eq!(server.send(earlier).await.unwrap().status(), 200);
+
+    telegram.reply_with(Reply::AcceptAfter(Arc::new(Semaphore::new(0))));
+    let request = json!({ "text": "x", "idempotency_key": KEY });
+    let sending = tokio::spawn(server.send(request.clone()));
+    eventually("Telegram has the request", async || telegram.count() == 2).await;
+    server.signal("KILL").await;
+    server.child.wait().await.unwrap();
+    assert!(sending.await.unwrap().is_err());
+
+    telegram.reply_with(Reply::Accept);
+    let server = Server::start(free_port(), &database, &telegram.url).await;
+    assert_eq!(
+        server.get("/deliveries/earlier").await["status"],
+        "delivered"
+    );
+    let path = format!("/deliveries/{KEY}");
+    assert_eq!(server.get(&path).await, json!({ "status": "sending" }));
+
+    let pool = PgPool::connect_with(options).await.unwrap();
+    sqlx::query("UPDATE deliveries SET claimed_at = claimed_at - interval '61 seconds'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(server.get(&path).await, json!({ "status": "unknown" }));
+    assert_eq!(server.send(request.clone()).await.unwrap().status(), 409);
+    assert_eq!(telegram.count(), 2);
+    let mut forced = request;
+    forced["force"] = json!(true);
+    assert_eq!(server.send(forced).await.unwrap().status(), 200);
+    assert_eq!(telegram.count(), 3);
+}
+
+#[sqlx::test(migrations = false)]
+async fn sigterm_finishes_the_send_in_progress(_: PgPoolOptions, options: PgConnectOptions) {
+    let telegram = MockTelegram::start().await;
+    let database = options.to_url_lossy().to_string();
+    let mut server = Server::start(free_port(), &database, &telegram.url).await;
+    let gate = Arc::new(Semaphore::new(0));
+    telegram.reply_with(Reply::AcceptAfter(gate.clone()));
+    let sending = tokio::spawn(server.send(json!({ "text": "x", "idempotency_key": KEY })));
+    eventually("Telegram has the request", async || telegram.count() == 1).await;
+
+    server.signal("TERM").await;
+    eventually("new connections are refused", async || {
+        let health = reqwest::get(format!("{}/health", server.url)).await;
+        health.is_err_and(|error| error.is_connect())
+    })
+    .await;
+    assert!(server.child.try_wait().unwrap().is_none());
+    gate.add_permits(1);
+    assert_eq!(sending.await.unwrap().unwrap().status(), 200);
+    let ended = tokio::time::timeout(Duration::from_secs(5), server.child.wait()).await;
+    assert!(
+        ended
+            .expect("exits after the last request")
+            .unwrap()
+            .success()
+    );
+}

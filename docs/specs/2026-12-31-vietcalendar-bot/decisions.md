@@ -4,45 +4,66 @@ Governing specification: [spec.md](./spec.md)
 
 ## Architectural rationale
 
-- Governs: REQ-001, REQ-002, REQ-003, REQ-004, REQ-005
+- Governs: REQ-001, REQ-002, REQ-003, REQ-004, REQ-005, REQ-006
 
-`vietcalendar-bot` mirrors the Rust (`Axum 0.8` + `Tokio` + `Clap` + `Utoipa`) operational baseline of `/Users/thanghoang/github/vietcalendar` so both services build, containerize, and deploy identically behind `vinhthang.dev`. Because the AI agent platform (`Muse AI`, `Claude Duet`, `Gemini Agent`) and `@BotFather` registration are not finalized yet, the architecture separates settled, vendor-neutral Telegram MCP/REST primitives and `DryRun` onboarding from the `[PROVISIONAL]` vendor connector (`REQ-005`).
+These choices were fixed by the owner or by the environment, so they have no ADR:
 
-## ADR-001: Vendor-neutral MCP and OpenAPI bridge with dry-run bootstrap
+- **External agent, no embedded LLM or scheduler.** The owner stated that "the agent likely will be on it own" and has not chosen a vendor. The service therefore offers generic operations over MCP and REST, and the vendor connector stays `[PROVISIONAL]` (`REQ-005`).
+- **PostgreSQL on the arm10 cluster.** Owner decision. It replaces the earlier JSON snapshot file, which lost state on container replacement and let two processes overwrite each other.
+- **`arm64`-only image.** Owner decision. The cluster also has an `amd64` node, `amd11`, so the pod needs a node selector. A second architecture would add a Rust build to every release without real failover, because PostgreSQL runs only on `arm10`. The `vietcalendar` workflow sets no build platform and so produces `amd64` on `ubuntu-latest`; it cannot be copied unchanged.
+- **`stdio` forwards to the service.** PostgreSQL is a `ClusterIP` Service, so a process on the owner's laptop cannot reach it. `vietcalendar-bot mcp` calls the REST API with the Bearer token instead, which also keeps database credentials inside the cluster and makes a second binary unnecessary.
+- **Mode is part of the delivery key.** Without it, a preview made before `@BotFather` registration would block the first real post with the same key.
+- **Rust, Axum, Tokio, Clap, and Utoipa** follow `vietcalendar`, so both services build and run the same way. Utoipa 5 emits only OpenAPI 3.1.
 
-- Governs: REQ-001, REQ-002, REQ-005
-- State: Proposed
-- Context and constraints: The owner has not selected the controlling AI agent yet (`Muse AI`, `Claude Duet`, or `Gemini Agent`), has not registered the bot with `@BotFather` yet, and clarified that daily lunar poetry is only one example use case.
+## ADR-001: Official MCP SDK instead of hand-written JSON-RPC
+
+- Governs: REQ-001
+- State: Accepted
+- Context and constraints: The agent is unknown, so the server must work with clients on the current stateless revision (`2026-07-28`) and with older clients that open with `initialize`. `vietcalendar` hand-writes the `2024-11-05` protocol in `src/mcp.rs`.
 - Viable options:
-  1. **Option A (Generic Dual-Transport MCP + OpenAPI Bridge with `DryRun` Mode):** Expose generic messaging/inbox primitives over MCP (`stdio` + HTTP `/mcp` + `/mcp/sse`) and OpenAPI 3.0 REST (`/api/v1/*`), boot in zero-token `DryRun` mode when `TELEGRAM_BOT_TOKEN` is absent, and defer vendor-specific outbound hooks under `REQ-005 [PROVISIONAL]`.
-  2. **Option B (Embedded-Agent Workflow Bot):** Embed an OpenAI/Gemini LLM client, internal cron scheduler, and poem-specific endpoints directly inside `vietcalendar-bot`.
-- Decision: Select **Option A**. Keeping `vietcalendar-bot` as a pure, authenticated Telegram MCP + OpenAPI bridge with `DryRun` mode allows immediate local validation before `@BotFather` setup and works out-of-the-box with any MCP-capable (`Claude Duet`, `Gemini Agent`, Desktop/CLI agents) or OpenAPI/HTTP-capable (`Muse AI`, webhook/tool runners) agent without rewriting routes per workflow.
-- Costs and risks: Requires an external agent or scheduler to trigger creative recurring posts (such as a daily poem), and requires explicit Bearer token authentication (`MCP_AUTH_TOKEN`) on exposed HTTP endpoints.
-- Rejected alternatives: **Option B** couples the binary to one LLM API format, forces code edits when switching from daily poems to holiday alerts or custom digests, and breaks local startup prior to `@BotFather` and LLM credential provisioning.
-- Inversion bound: If the owner permanently settles on a single headless deployment where no external agent exists and sub-second autonomous AI replies are required 24/7 inside a single container, embedding a direct LLM HTTP client inside `vietcalendar-bot` would outperform the external-agent bridge.
-- Affected components: `src/mcp.rs`, `src/handlers.rs`, `src/config.rs`, `src/telegram.rs`, `src/main.rs`, `src/bin/vietcalendar-bot-mcp.rs`.
+  1. **Option A (`rmcp`, the official Rust SDK, 3.17.1 inspected):** Its Streamable HTTP and `stdio` servers handle both protocol eras, version errors, and `Host`/`Origin` validation. It has no HTTP+SSE server.
+  2. **Option B (hand-written JSON-RPC, extending the `vietcalendar` pattern):** No new dependency, full control, and able to serve `/mcp/sse`.
+- Decision: **Option A**. The five tools need nothing beyond the protocol, and Option B would mean implementing and maintaining two eras of version negotiation, required headers, and origin checks by hand.
+- Costs and risks: `rmcp` released 12 versions between 2026-10-26 and 2026-12-28, so it is pinned through `Cargo.lock`. It accepts only loopback `Host` values by default, so `PUBLIC_HOSTS` must name the public hostname or every remote call fails with `403`.
+- Rejected alternatives: Option B's one unique capability, `/mcp/sse`, was dropped by the owner.
+- Inversion bound: Two breaking `rmcp` major upgrades forced on this service within 12 months, or a connected agent needing a protocol revision that `rmcp` does not serve.
+- Affected components: `src/mcp.rs`, `src/main.rs`, `Cargo.toml`.
 
-## ADR-002: Scale-to-zero webhook and atomic JSON state ledger
+## ADR-002: Telegram webhook instead of long polling
 
-- Governs: REQ-003, REQ-004
-- State: Proposed
-- Context and constraints: `vietcalendar` targets scale-to-zero containers (Google Cloud Run `--min-instances 0`, Fly.io, or lightweight VPS Docker) and requires duplicate-send protection (`idempotency_key`) plus a bounded `100`-message webhook inbox without heavy native C dependencies.
+- Governs: REQ-004
+- State: Accepted
+- Context and constraints: The owner chose a webhook when the target was a scale-to-zero container. The service now runs continuously on Kubernetes, which makes long polling workable, so the choice needs a reason that still holds.
 - Viable options:
-  1. **Option A (`POST /telegram/webhook` + In-Memory `RwLock` with Atomic JSON File Snapshot):** Receive inbound updates via secret-verified HTTP webhook and persist delivery keys plus bounded FIFO inbox state via temp-file write + POSIX `rename` (`STATE_FILE`).
-  2. **Option B (Background `getUpdates` Long-Polling + Embedded SQLite):** Run a persistent background polling loop and store deliveries/inbox rows in `rusqlite` (`libsqlite3-sys`).
-- Decision: Select **Option A**. HTTP webhooks wake scale-to-zero Cloud Run instances cleanly on `/today` or user messages, while `serde_json` write-temp-and-rename avoids C toolchain/FFI bloat, keeps compile times fast per Simple Rust rules, and supports both volume-backed VPS persistence and ephemeral stateless containers.
-- Costs and risks: Full-snapshot JSON writes are `O(N)` in stored keys, and single-file state assumes a single active writer instance (`max-instances=1` when persistence is relied upon).
-- Rejected alternatives: **Option B** (`getUpdates` polling) stalls or prevents scale-to-zero on Cloud Run and conflicts with webhook delivery, while SQLite adds unnecessary FFI complexity for a bounded `100`-item inbox and compact idempotency map.
-- Inversion bound: If deployment scales horizontally past `1` concurrent writer instance (`max-instances > 1`) or retained idempotency/inbox history exceeds `10,000` records (`>5 MB` per snapshot write), a shared network store (Redis/Postgres) or WAL-mode SQLite on a dedicated single-node volume replaces the atomic JSON snapshot.
-- Affected components: `src/state.rs`, `src/handlers.rs`, `src/vietcalendar.rs`.
+  1. **Option A (`POST /telegram/webhook`):** Telegram pushes updates to a public HTTPS URL, checked by a secret header.
+  2. **Option B (`getUpdates` long polling):** A background loop pulls updates. It needs no public URL or webhook secret, but Telegram allows only one consumer per token.
+- Decision: **Option A**, keeping the owner's choice. An agent outside the cluster needs the same public hostname for `/mcp`, so the webhook adds one route rather than new exposure, and there is no background loop to supervise.
+- Costs and risks: `/telegram/webhook` is reachable from the internet, so it rejects every request while the secret is unset. Telegram retries any non-2xx answer; the service relies on that only when it cannot record an update.
+- Rejected alternatives: Option B adds a long-lived task and a stored offset, and could conflict with a second pod during a rollout.
+- Inversion bound: If the bot has no public HTTPS hostname when the owner is ready to activate it (for example, because the agent runs inside the cluster), long polling becomes the simpler option.
+- Affected components: `src/handlers.rs`, `src/telegram.rs`, `src/main.rs`.
+
+## ADR-003: Unconfirmed sends become unknown instead of retryable
+
+- Governs: REQ-003
+- State: Accepted
+- Context and constraints: Telegram's `sendMessage` has no idempotency parameter. After a timeout, a `5xx`, or a crash, the service cannot tell whether the message was posted.
+- Viable options:
+  1. **Option A (at most once):** Record the claim before sending. Anything not confirmed or certainly rejected becomes `unknown` and is sent again only with `force: true`.
+  2. **Option B (at least once):** Release the claim on any failure so that the next retry sends.
+- Decision: **Option A**, chosen by the owner. A duplicate post is visible to everyone in the chat and cannot be prevented afterwards, while a missed post can be resent once someone looks.
+- Costs and risks: A post can be missing until the agent or owner acts on `unknown`. The status is therefore explicit in every response and in `get_delivery_status`.
+- Rejected alternatives: Option B is simpler, with no extra state, but turns every ambiguous failure into a possible duplicate.
+- Inversion bound: More than 1 in 100 keyed sends in a month ending as `unknown`; at that rate missed posts cost more than occasional duplicates.
+- Affected components: `src/service.rs`, `src/store.rs`, `src/telegram.rs`.
 
 ## Gate 1: normative review
 
 | Check | Status | Evidence / required correction |
 | --- | --- | --- |
-| Codebase grounding | PASS | Inspected `/Users/thanghoang/github/vietcalendar` (`Cargo.toml`, `src/main.rs`, `src/mcp.rs`, `src/models.rs`, `GEMINI.md`) and verified greenfield repo `/Users/thanghoang/github/vietcalendar-bot`. |
-| Attributable intent and explicit scope | PASS | `REQ-001..REQ-005` trace directly to owner prompts and clarifications (generic tools, pre-BotFather dry-run, `/today` via `vinhthang.dev`, poem as example only, explicit `Non-goals`). |
-| Observable requirements and meaningful acceptance criteria | PASS | `REQ-001..REQ-004` each specify deterministic EARS success and boundary/failure ACs (`AC-001-1..AC-004-2`), and `REQ-005` defines settled `AC-005-1` plus scoped `AC-005-2 [PROVISIONAL]`. |
-| Assumptions and owner-deferred questions are explicit | PASS | Reversible defaults (`VIETCALENDAR_URL`, `STATE_FILE`) and owner-deferred agent choice (`Muse AI` / `Claude Duet` / `Gemini Agent` in `REQ-005 [PROVISIONAL]`) are explicitly recorded with zero `TODO` markers. |
-| Architectural rationale respects requirements | PASS | `ADR-001` and `ADR-002` govern `REQ-001..REQ-005` with concrete viable options, tradeoffs, and numeric/topological Inversion Bounds without overriding any requirement. |
-| IDs, references, and revision route are consistent | PASS | Fresh greenfield allocation `REQ-001..REQ-005` and `ADR-001..ADR-002` synchronized between `docs/specs/INDEX.md`, `spec.md`, and `decisions.md`. |
+| Codebase grounding | PASS | Read `vietcalendar` (`Cargo.toml`, `Cargo.lock`, `src/main.rs`, `src/mcp.rs`, `src/handlers.rs`, `src/models.rs`, `GEMINI.md`), called its live `GET /` and `get_today_lunar`, inspected the arm10 cluster read-only, and read the source of `rmcp` 3.17.1, `sqlx` 0.9.1, and `utoipa` 5.5.0. |
+| Attributable intent and explicit scope | PASS | Each requirement quotes the owner or names the owner's recorded selection. Deployment steps the owner performs are listed under `Non-goals`. |
+| Observable requirements and meaningful acceptance criteria | PASS | `REQ-001..REQ-004` and `REQ-006` each have a success criterion and boundary criteria with exact statuses and error codes, including unset secrets, missing defaults, and unconfirmed sends. `REQ-005` has settled `AC-005-1` and reserved `AC-005-2`. |
+| Assumptions and owner-deferred questions are explicit | PASS | Six reversible assumptions are listed in `spec.md`; the agent vendor is deferred in `REQ-005 [PROVISIONAL]` with an owner and blocked scope. |
+| Architectural rationale respects requirements | PASS | Owner-fixed choices are in the rationale. `ADR-001..ADR-003` each compare two workable options and give a measurable inversion bound. |
+| IDs, references, and revision route are consistent | PASS | The package was never tested or approved, so it is amended in place: `REQ-001..REQ-005` keep their IDs, `REQ-006` and `ADR-003` are new, and the still-`Proposed` `ADR-001` and `ADR-002` are refined. `INDEX.md` matches. |
