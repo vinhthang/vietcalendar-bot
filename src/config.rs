@@ -114,6 +114,19 @@ impl Env {
         }
     }
 
+    fn redis_url(&self) -> Result<Option<Secret>, ConfigError> {
+        let name = "REDIS_URL";
+        let Some(value) = self.get(name) else {
+            return Ok(None);
+        };
+        // The client also accepts Unix sockets, and TLS is not compiled in.
+        if value.starts_with("redis://") && redis::Client::open(value).is_ok() {
+            Ok(Some(Secret::new(value)))
+        } else {
+            Err(invalid(name, "expected a redis:// URL"))
+        }
+    }
+
     /// The token has to survive a round trip through an HTTP header.
     fn auth_token(&self) -> Result<Secret, ConfigError> {
         let name = "MCP_AUTH_TOKEN";
@@ -143,6 +156,8 @@ pub struct ServeConfig {
     pub allowed_chat_ids: BTreeSet<i64>,
     pub auth_token: Secret,
     pub database_url: Secret,
+    /// Absent when registrations are cached in memory only.
+    pub redis_url: Option<Secret>,
     pub public_hosts: Vec<String>,
     pub vietcalendar_url: String,
     pub port: u16,
@@ -182,6 +197,7 @@ impl ServeConfig {
                 .collect(),
             auth_token: env.auth_token()?,
             database_url: Secret::new(env.require("DATABASE_URL")?),
+            redis_url: env.redis_url()?,
             public_hosts: env.list("PUBLIC_HOSTS", host_entry)?,
             vietcalendar_url: env.base_url("VIETCALENDAR_URL", DEFAULT_VIETCALENDAR_URL)?,
             port,
@@ -396,6 +412,30 @@ mod tests {
         }
     }
 
+    /// AC-012-2
+    #[test]
+    fn redis_url_is_optional_and_checked_without_showing_it() {
+        for extra in [&[][..], &[("REDIS_URL", " ")][..]] {
+            assert!(serve(extra).unwrap().redis_url.is_none());
+        }
+        for value in ["redis://redis:6379", "redis://:hidden@redis/2"] {
+            let config = serve(&[("REDIS_URL", value)]).unwrap();
+            assert_eq!(config.redis_url.unwrap().expose(), value);
+        }
+        for value in [
+            "http://:hidden@redis",
+            "redis:6379",
+            "redis://",
+            "redis://:hidden@redis/first",
+            "rediss://:hidden@redis",
+            "unix:///hidden.sock",
+        ] {
+            let error = serve(&[("REDIS_URL", value)]).unwrap_err().to_string();
+            assert!(error.contains("REDIS_URL"), "{error}");
+            assert!(!error.contains("hidden"), "{error}");
+        }
+    }
+
     #[test]
     fn webhook_secret_unset_or_empty_is_none() {
         for extra in [&[][..], &[("TELEGRAM_WEBHOOK_SECRET", "")][..]] {
@@ -410,6 +450,7 @@ mod tests {
             ("DATABASE_URL", "postgres://u:hidden-db@db/bot"),
             ("TELEGRAM_BOT_TOKEN", "1:hidden-bot"),
             ("TELEGRAM_WEBHOOK_SECRET", "hidden-hook"),
+            ("REDIS_URL", "redis://:hidden-redis@redis"),
         ])
         .unwrap();
         let printed = format!("{config:?}");

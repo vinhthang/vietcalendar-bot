@@ -13,6 +13,15 @@ use crate::config::Secret;
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 const TOTAL_LIMIT: Duration = Duration::from_secs(10);
 
+/// The command menu, also listed by `/start` and `/help`.
+pub const BOT_COMMANDS: [(&str, &str); 5] = [
+    ("start", "Menu lệnh và trạng thái đăng ký"),
+    ("help", "Danh sách lệnh hỗ trợ"),
+    ("today", "Lịch âm hôm nay"),
+    ("register", "Đăng ký nhận tin và gửi tin cho trợ lý AI"),
+    ("unregister", "Hủy đăng ký và xóa tin nhắn chờ"),
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutgoingMessage {
     pub chat_id: i64,
@@ -130,6 +139,15 @@ impl Telegram {
 
     pub async fn delete_webhook(&self) -> Result<Value, String> {
         self.administer("deleteWebhook", json!({})).await
+    }
+
+    /// Replaces Telegram's command menu for every chat.
+    pub async fn set_my_commands(&self) -> Result<Value, String> {
+        let commands = BOT_COMMANDS.map(
+            |(command, description)| json!({ "command": command, "description": description }),
+        );
+        let body = json!({ "commands": commands });
+        self.administer("setMyCommands", body).await
     }
 
     async fn administer(&self, method: &str, body: Value) -> Result<Value, String> {
@@ -436,6 +454,39 @@ mod tests {
                 (path("deleteWebhook"), json!({})),
             ]
         );
+    }
+
+    /// AC-008-3
+    #[tokio::test]
+    async fn the_menu_has_exactly_the_five_commands() {
+        let (url, requests) = mock(axum::Json(json!({ "ok": true, "result": true }))).await;
+        assert_eq!(client(&url).set_my_commands().await, Ok(json!(true)));
+        let command =
+            |name: &str, description: &str| json!({ "command": name, "description": description });
+        let body = json!({
+            "commands": [
+                command("start", "Menu lệnh và trạng thái đăng ký"),
+                command("help", "Danh sách lệnh hỗ trợ"),
+                command("today", "Lịch âm hôm nay"),
+                command("register", "Đăng ký nhận tin và gửi tin cho trợ lý AI"),
+                command("unregister", "Hủy đăng ký và xóa tin nhắn chờ"),
+            ]
+        });
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [(format!("/bot{TOKEN}/setMyCommands"), body)]
+        );
+    }
+
+    /// AC-008-4
+    #[tokio::test]
+    async fn a_failed_menu_update_explains_without_the_token() {
+        let (url, _) = mock((StatusCode::INTERNAL_SERVER_ERROR, "oops")).await;
+        let silent = raw_server(None, Duration::from_secs(5)).await;
+        for url in [url, format!("http://{silent}"), "http://127.0.0.1:1".into()] {
+            let error = client(&url).set_my_commands().await.unwrap_err();
+            assert!(!error.is_empty() && !error.contains("secret"), "{error}");
+        }
     }
 
     #[tokio::test]

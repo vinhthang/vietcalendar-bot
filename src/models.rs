@@ -202,6 +202,9 @@ pub struct InboxItem {
     #[serde(serialize_with = "time::serde::rfc3339::serialize")]
     pub sent_at: OffsetDateTime,
     pub acked: bool,
+    /// `true` if the owner's configuration lists this chat. Otherwise the text comes from a member
+    /// of the public who registered.
+    pub allowlisted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -210,6 +213,27 @@ pub struct InboxResponse {
     pub items: Vec<InboxItem>,
     /// Every message held, acknowledged or not.
     pub total_buffered: i64,
+}
+
+/// A private chat that used `/register`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema, sqlx::FromRow)]
+pub struct RegisteredUser {
+    pub chat_id: i64,
+    /// Without the `@`. Users choose it and `display_name` themselves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(serialize_with = "time::serde::rfc3339::serialize")]
+    pub registered_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ListUsersResponse {
+    /// Ordered by `chat_id`. Fewer than `limit` means that this is the last page.
+    pub users: Vec<RegisteredUser>,
+    /// Every registered user, on this page or not.
+    pub total_registered: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]

@@ -1,7 +1,9 @@
-//! Every SQL statement: the delivery ledger, processed updates, and the inbox.
+//! Every SQL statement: the delivery ledger, processed updates, the inbox, and
+//! registered users.
 //!
 //! All times come from the database clock, so replicas and restarts agree.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use sqlx::Connection;
@@ -11,7 +13,10 @@ use uuid::Uuid;
 
 use crate::config::Secret;
 use crate::error::AppError;
-use crate::models::{DeliveryState, DeliveryStatusResponse, InboxItem, InboxResponse, Mode};
+use crate::models::{
+    DeliveryState, DeliveryStatusResponse, InboxItem, InboxResponse, ListUsersResponse, Mode,
+    RegisteredUser,
+};
 
 pub const INBOX_CAPACITY: i64 = 100;
 /// Covers the pool's 3-second wait for a connection plus the statements.
@@ -22,6 +27,8 @@ const STARTUP_LIMIT: Duration = Duration::from_secs(10);
 /// Another session can hold a lock that the migrations need.
 const MIGRATION_LIMIT: Duration = Duration::from_secs(30);
 const STARTUP_RETRY: Duration = Duration::from_millis(250);
+/// Advisory lock held while the inbox or the right to write to it changes.
+const INBOX_LOCK: i64 = 7_164_928_350;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryKey {
@@ -55,6 +62,46 @@ pub struct NewMessage {
     pub sender_name: Option<String>,
     pub text: String,
     pub sent_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Stored,
+    /// The update was already processed.
+    Duplicate,
+    /// The chat is neither allowlisted nor registered, so nothing was recorded.
+    NotRegistered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewUser {
+    pub chat_id: i64,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Registration {
+    New,
+    /// The chat was registered before. Its names are now current.
+    Updated,
+    /// The update was already processed.
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    NotRegistered,
+    /// The update was already processed.
+    Duplicate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
+pub struct Counts {
+    /// Unacknowledged inbox messages.
+    pub pending: i64,
+    pub registered: i64,
 }
 
 #[derive(Clone)]
@@ -291,23 +338,32 @@ impl Store {
     }
 
     /// Records the update and stores its message, evicting above the capacity.
-    /// Returns `false` if the update was already processed.
-    pub async fn store_message(&self, message: &NewMessage) -> Result<bool, AppError> {
-        bounded("store message", self.try_store_message(message)).await
+    pub async fn store_message(
+        &self,
+        message: &NewMessage,
+        allowlist: &BTreeSet<i64>,
+    ) -> Result<StoreOutcome, AppError> {
+        bounded("store message", self.try_store_message(message, allowlist)).await
     }
 
-    async fn try_store_message(&self, message: &NewMessage) -> Result<bool, sqlx::Error> {
+    async fn try_store_message(
+        &self,
+        message: &NewMessage,
+        allowlist: &BTreeSet<i64>,
+    ) -> Result<StoreOutcome, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         // Two transactions could otherwise each count 100 rows and leave 101.
-        sqlx::query("SELECT pg_advisory_xact_lock(7164928350)")
-            .execute(&mut *tx)
-            .await?;
-        if !insert_update(&mut tx, message.update_id).await? {
-            return Ok(false);
+        lock_inbox(&mut tx).await?;
+        // The caller's answer can be out of date. Under the lock, this one
+        // cannot be overtaken by `unregister_user`.
+        if !allowlist.contains(&message.chat_id)
+            && !is_registered(&mut *tx, message.chat_id).await?
+        {
+            return Ok(StoreOutcome::NotRegistered);
         }
-        // PostgreSQL text cannot hold NUL, and failing here would make Telegram
-        // redeliver the same update for a day.
-        let without_nul = |value: &str| value.replace('\0', "");
+        if !insert_update(&mut tx, message.update_id).await? {
+            return Ok(StoreOutcome::Duplicate);
+        }
         sqlx::query(
             "INSERT INTO inbox (update_id, chat_id, message_id, message_thread_id, sender_id, \
                sender_name, text, sent_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
@@ -323,31 +379,145 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
+            // Acknowledged entries go first and unacknowledged ones of
+            // allowlisted chats last. In between, the chat with the most
+            // waiting entries loses its oldest, so a flood displaces itself.
             "DELETE FROM inbox WHERE update_id IN ( \
-               SELECT update_id FROM inbox ORDER BY (acked_at IS NULL), sent_at, update_id \
+               SELECT update_id FROM ( \
+                 SELECT update_id, sent_at, acked_at IS NULL AS waiting, \
+                   chat_id = ANY($2) AS allowlisted, \
+                   count(*) FILTER (WHERE acked_at IS NULL) OVER (PARTITION BY chat_id) \
+                     AS chat_waiting \
+                 FROM inbox) AS entry \
+               ORDER BY waiting, allowlisted AND waiting, \
+                 CASE WHEN waiting AND NOT allowlisted THEN chat_waiting END DESC NULLS LAST, \
+                 sent_at, update_id \
                LIMIT greatest((SELECT count(*) FROM inbox) - $1, 0))",
         )
         .bind(INBOX_CAPACITY)
+        .bind(Vec::from_iter(allowlist))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(StoreOutcome::Stored)
+    }
+
+    pub async fn is_registered(&self, chat_id: i64) -> Result<bool, AppError> {
+        bounded("look up user", is_registered(&self.pool, chat_id)).await
+    }
+
+    /// Records the update and registers the chat, or updates its names. After
+    /// an error, the change may or may not have been committed.
+    pub async fn register_user(
+        &self,
+        update_id: i64,
+        user: &NewUser,
+    ) -> Result<Registration, AppError> {
+        bounded("register user", async {
+            let mut tx = self.pool.begin().await?;
+            if !insert_update(&mut tx, update_id).await? {
+                return Ok(Registration::Duplicate);
+            }
+            let is_new: bool = sqlx::query_scalar(
+                "INSERT INTO bot_users (chat_id, username, display_name) VALUES ($1, $2, $3) \
+                 ON CONFLICT (chat_id) DO UPDATE \
+                   SET username = EXCLUDED.username, display_name = EXCLUDED.display_name \
+                 RETURNING old.chat_id IS NULL",
+            )
+            .bind(user.chat_id)
+            .bind(user.username.as_deref().map(without_nul))
+            .bind(user.display_name.as_deref().map(without_nul))
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(if is_new {
+                Registration::New
+            } else {
+                Registration::Updated
+            })
+        })
+        .await
+    }
+
+    /// Records the update, removes the chat, and unless `keep_inbox` deletes
+    /// its messages. After an error, the change may or may not have been committed.
+    pub async fn unregister_user(
+        &self,
+        update_id: i64,
+        chat_id: i64,
+        keep_inbox: bool,
+    ) -> Result<Removal, AppError> {
+        bounded("remove user", async {
+            let mut tx = self.pool.begin().await?;
+            // A message that passed its check must be stored before the
+            // deletion below, not after it.
+            lock_inbox(&mut tx).await?;
+            if !insert_update(&mut tx, update_id).await? {
+                return Ok(Removal::Duplicate);
+            }
+            let removed = sqlx::query("DELETE FROM bot_users WHERE chat_id = $1")
+                .bind(chat_id)
+                .execute(&mut *tx)
+                .await?;
+            if !keep_inbox {
+                sqlx::query("DELETE FROM inbox WHERE chat_id = $1")
+                    .bind(chat_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            Ok(if removed.rows_affected() == 1 {
+                Removal::Removed
+            } else {
+                Removal::NotRegistered
+            })
+        })
+        .await
+    }
+
+    /// One page of users with a greater `chat_id` than `after_chat_id`.
+    pub async fn list_users(
+        &self,
+        after_chat_id: Option<i64>,
+        limit: i64,
+    ) -> Result<ListUsersResponse, AppError> {
+        bounded("list users", async {
+            let users = sqlx::query_as::<_, RegisteredUser>(
+                "SELECT chat_id, username, display_name, registered_at FROM bot_users \
+                 WHERE $1::bigint IS NULL OR chat_id > $1 ORDER BY chat_id LIMIT $2",
+            )
+            .bind(after_chat_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?;
+            let total_registered = sqlx::query_scalar("SELECT count(*) FROM bot_users")
+                .fetch_one(&self.pool)
+                .await?;
+            Ok(ListUsersResponse {
+                users,
+                total_registered,
+            })
+        })
+        .await
     }
 
     pub async fn list_inbox(
         &self,
         include_acked: bool,
         limit: i64,
+        allowlist: &BTreeSet<i64>,
     ) -> Result<InboxResponse, AppError> {
         bounded("list inbox", async {
             // `update_id` alone is not an order: Telegram can restart the sequence.
             let items = sqlx::query_as::<_, InboxItem>(
                 "SELECT update_id, chat_id, message_id, message_thread_id, sender_id, \
-                   sender_name, text, sent_at, acked_at IS NOT NULL AS acked \
+                   sender_name, text, sent_at, acked_at IS NOT NULL AS acked, \
+                   chat_id = ANY($3) AS allowlisted \
                  FROM inbox WHERE $1 OR acked_at IS NULL ORDER BY sent_at, update_id LIMIT $2",
             )
             .bind(include_acked)
             .bind(limit)
+            .bind(Vec::from_iter(allowlist))
             .fetch_all(&self.pool)
             .await?;
             let total_buffered = sqlx::query_scalar("SELECT count(*) FROM inbox")
@@ -372,9 +542,12 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    pub async fn pending(&self) -> Result<i64, AppError> {
-        let query = sqlx::query_scalar("SELECT count(*) FROM inbox WHERE acked_at IS NULL");
-        bounded("count pending messages", query.fetch_one(&self.pool)).await
+    pub async fn counts(&self) -> Result<Counts, AppError> {
+        let query = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM inbox WHERE acked_at IS NULL) AS pending, \
+               (SELECT count(*) FROM bot_users) AS registered",
+        );
+        bounded("count messages and users", query.fetch_one(&self.pool)).await
     }
 }
 
@@ -408,6 +581,30 @@ async fn insert_update(tx: &mut PgConnection, update_id: i64) -> Result<bool, sq
             .execute(&mut *tx)
             .await?;
     Ok(done.rows_affected() == 1)
+}
+
+async fn is_registered(
+    database: impl sqlx::PgExecutor<'_>,
+    chat_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT FROM bot_users WHERE chat_id = $1)")
+        .bind(chat_id)
+        .fetch_one(database)
+        .await
+}
+
+/// PostgreSQL text cannot hold NUL, and failing on it would make Telegram
+/// redeliver the same update for a day.
+fn without_nul(value: &str) -> String {
+    value.replace('\0', "")
+}
+
+async fn lock_inbox(tx: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(INBOX_LOCK)
+        .execute(tx)
+        .await?;
+    Ok(())
 }
 
 /// Limits a whole operation, so a stalled connection cannot hang a request.
@@ -475,14 +672,22 @@ mod tests {
         }
     }
 
+    fn allowlist() -> BTreeSet<i64> {
+        BTreeSet::from([42])
+    }
+
+    async fn stored(store: &Store, message: &NewMessage) -> StoreOutcome {
+        store.store_message(message, &allowlist()).await.unwrap()
+    }
+
     async fn inbox_ids(store: &Store) -> Vec<i64> {
-        let inbox = store.list_inbox(true, 100).await.unwrap();
+        let inbox = store.list_inbox(true, 100, &allowlist()).await.unwrap();
         inbox.items.iter().map(|item| item.update_id).collect()
     }
 
     async fn fill_inbox(store: &Store, ids: std::ops::RangeInclusive<i64>) {
         for id in ids {
-            assert!(store.store_message(&message(id)).await.unwrap());
+            assert_eq!(stored(store, &message(id)).await, StoreOutcome::Stored);
         }
     }
 
@@ -689,17 +894,17 @@ mod tests {
     async fn inbox_lists_oldest_first_and_acknowledges_repeatably(pool: PgPool) {
         let store = Store::new(pool);
         for id in [3, 1, 2] {
-            assert!(store.store_message(&message(id)).await.unwrap());
+            assert_eq!(stored(&store, &message(id)).await, StoreOutcome::Stored);
         }
         assert_eq!(inbox_ids(&store).await, [1, 2, 3]);
-        assert_eq!(store.pending().await.unwrap(), 3);
+        assert_eq!(store.counts().await.unwrap().pending, 3);
 
         assert!(store.ack(1).await.unwrap());
         assert!(store.ack(1).await.unwrap());
         assert!(!store.ack(99).await.unwrap());
-        assert_eq!(store.pending().await.unwrap(), 2);
+        assert_eq!(store.counts().await.unwrap().pending, 2);
 
-        let pending = store.list_inbox(false, 1).await.unwrap();
+        let pending = store.list_inbox(false, 1, &allowlist()).await.unwrap();
         assert_eq!(pending.total_buffered, 3);
         let expected = message(2);
         assert_eq!(
@@ -714,9 +919,10 @@ mod tests {
                 text: "message 2".into(),
                 sent_at: expected.sent_at,
                 acked: false,
+                allowlisted: true,
             }]
         );
-        let all = store.list_inbox(true, 100).await.unwrap();
+        let all = store.list_inbox(true, 100, &allowlist()).await.unwrap();
         assert_eq!(
             all.items.iter().map(|item| item.acked).collect::<Vec<_>>(),
             [true, false, false]
@@ -750,11 +956,11 @@ mod tests {
         let inserts: Vec<_> = (99..=118)
             .map(|id| {
                 let store = store.clone();
-                tokio::spawn(async move { store.store_message(&message(id)).await.unwrap() })
+                tokio::spawn(async move { stored(&store, &message(id)).await })
             })
             .collect();
         for insert in inserts {
-            assert!(insert.await.unwrap());
+            assert_eq!(insert.await.unwrap(), StoreOutcome::Stored);
         }
         assert_eq!(inbox_ids(&store).await.len(), 100);
     }
@@ -765,19 +971,19 @@ mod tests {
         let attempts: Vec<_> = (0..10)
             .map(|_| {
                 let store = store.clone();
-                tokio::spawn(async move { store.store_message(&message(5)).await.unwrap() })
+                tokio::spawn(async move { stored(&store, &message(5)).await })
             })
             .collect();
         let mut effects = 0;
         for attempt in attempts {
-            effects += i32::from(attempt.await.unwrap());
+            effects += i32::from(attempt.await.unwrap() == StoreOutcome::Stored);
         }
         assert_eq!(effects, 1);
         assert_eq!(inbox_ids(&store).await, [5]);
 
         assert!(!store.record_update(5).await.unwrap());
         assert!(store.record_update(6).await.unwrap());
-        assert!(!store.store_message(&message(6)).await.unwrap());
+        assert_eq!(stored(&store, &message(6)).await, StoreOutcome::Duplicate);
         assert_eq!(inbox_ids(&store).await, [5]);
     }
 
@@ -815,8 +1021,8 @@ mod tests {
             sender_name: Some("L\0an".into()),
             ..message(1)
         };
-        assert!(store.store_message(&odd).await.unwrap());
-        let inbox = store.list_inbox(true, 1).await.unwrap();
+        assert_eq!(stored(&store, &odd).await, StoreOutcome::Stored);
+        let inbox = store.list_inbox(true, 1, &allowlist()).await.unwrap();
         assert_eq!(inbox.items[0].text, "ab");
         assert_eq!(inbox.items[0].sender_name.as_deref(), Some("Lan"));
     }
@@ -825,10 +1031,310 @@ mod tests {
     async fn a_closed_database_is_reported_as_unavailable(pool: PgPool) {
         let store = Store::new(pool.clone());
         pool.close().await;
-        assert_eq!(store.pending().await, Err(AppError::StorageUnavailable));
+        assert_eq!(store.counts().await, Err(AppError::StorageUnavailable));
         assert_eq!(
             store.claim(live(), false).await,
             Err(AppError::StorageUnavailable)
         );
+    }
+
+    // ---- Registered users ----
+
+    fn user(chat_id: i64) -> NewUser {
+        NewUser {
+            chat_id,
+            username: Some(format!("user_{chat_id}")),
+            display_name: Some(format!("User {chat_id}")),
+        }
+    }
+
+    async fn register(store: &Store, update_id: i64, chat_id: i64) {
+        let outcome = store.register_user(update_id, &user(chat_id)).await;
+        assert_eq!(outcome, Ok(Registration::New));
+    }
+
+    fn message_from(chat_id: i64, update_id: i64) -> NewMessage {
+        NewMessage {
+            chat_id,
+            ..message(update_id)
+        }
+    }
+
+    /// Waits until `count` other sessions wait for an advisory lock.
+    async fn until_waiting(pool: &PgPool, count: i64) {
+        for _ in 0..200 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{count} sessions never waited");
+    }
+
+    /// AC-007-1
+    #[sqlx::test]
+    async fn registering_again_updates_the_names_and_keeps_the_time(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        assert!(!store.is_registered(5).await.unwrap());
+        register(&store, 1, 5).await;
+        assert!(store.is_registered(5).await.unwrap());
+        assert!(!store.is_registered(6).await.unwrap());
+        sqlx::query("UPDATE bot_users SET registered_at = '2026-01-02 03:04:05Z'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let renamed = NewUser {
+            chat_id: 5,
+            username: None,
+            display_name: Some("L\0an".into()),
+        };
+        assert_eq!(
+            store.register_user(2, &renamed).await,
+            Ok(Registration::Updated)
+        );
+        // Neither update takes effect twice.
+        assert_eq!(
+            store.register_user(1, &user(5)).await,
+            Ok(Registration::Duplicate)
+        );
+        assert_eq!(
+            store.list_users(None, 10).await.unwrap(),
+            ListUsersResponse {
+                users: vec![RegisteredUser {
+                    chat_id: 5,
+                    username: None,
+                    display_name: Some("Lan".into()),
+                    registered_at: datetime!(2026-01-02 03:04:05 UTC),
+                }],
+                total_registered: 1,
+            }
+        );
+    }
+
+    /// AC-007-3
+    #[sqlx::test]
+    async fn removing_a_user_deletes_only_their_messages(pool: PgPool) {
+        let store = Store::new(pool);
+        register(&store, 1, 5).await;
+        register(&store, 2, 6).await;
+        for (chat_id, update_id) in [(5, 11), (5, 12), (6, 13), (42, 14)] {
+            let message = message_from(chat_id, update_id);
+            assert_eq!(stored(&store, &message).await, StoreOutcome::Stored);
+        }
+        store.ack(11).await.unwrap();
+
+        assert_eq!(
+            store.unregister_user(21, 5, false).await,
+            Ok(Removal::Removed)
+        );
+        assert!(!store.is_registered(5).await.unwrap());
+        assert!(store.is_registered(6).await.unwrap());
+        assert_eq!(inbox_ids(&store).await, [13, 14]);
+        assert_eq!(
+            store.unregister_user(21, 6, false).await,
+            Ok(Removal::Duplicate)
+        );
+        assert!(store.is_registered(6).await.unwrap());
+
+        // An allowlisted chat keeps its messages, registered or not.
+        register(&store, 3, 42).await;
+        for (update_id, expected) in [(22, Removal::Removed), (23, Removal::NotRegistered)] {
+            let outcome = store.unregister_user(update_id, 42, true).await;
+            assert_eq!(outcome, Ok(expected));
+            assert_eq!(inbox_ids(&store).await, [13, 14]);
+        }
+    }
+
+    /// AC-007-3
+    #[sqlx::test]
+    async fn removal_clears_what_a_user_left_behind(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        register(&store, 1, 5).await;
+        stored(&store, &message_from(5, 11)).await;
+        sqlx::query("DELETE FROM bot_users")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.unregister_user(2, 5, false).await,
+            Ok(Removal::NotRegistered)
+        );
+        assert!(inbox_ids(&store).await.is_empty());
+    }
+
+    /// AC-007-2, INV-6
+    #[sqlx::test]
+    async fn a_message_from_an_unknown_chat_is_not_recorded(pool: PgPool) {
+        let store = Store::new(pool);
+        assert_eq!(
+            stored(&store, &message_from(5, 11)).await,
+            StoreOutcome::NotRegistered
+        );
+        assert!(inbox_ids(&store).await.is_empty());
+        // The update can still take effect once the chat is registered.
+        register(&store, 1, 5).await;
+        assert_eq!(
+            stored(&store, &message_from(5, 11)).await,
+            StoreOutcome::Stored
+        );
+    }
+
+    /// AC-007-4, INV-7: both orders at the lock that `store_message` takes.
+    #[sqlx::test]
+    async fn no_message_outlives_a_concurrent_removal(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        for (round, message_first) in [true, false].into_iter().enumerate() {
+            let base = 100 * (round as i64 + 1);
+            register(&store, base, 5).await;
+            let mut holder = pool.begin().await.unwrap();
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(INBOX_LOCK)
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let (writer, remover) = (store.clone(), store.clone());
+            let write = async move { stored(&writer, &message_from(5, base + 1)).await };
+            let remove = async move { remover.unregister_user(base + 2, 5, false).await };
+            let (written, removed);
+            if message_first {
+                let write = tokio::spawn(write);
+                until_waiting(&pool, 1).await;
+                let remove = tokio::spawn(remove);
+                until_waiting(&pool, 2).await;
+                holder.commit().await.unwrap();
+                (written, removed) = (write.await.unwrap(), remove.await.unwrap());
+                assert_eq!(written, StoreOutcome::Stored);
+            } else {
+                let remove = tokio::spawn(remove);
+                until_waiting(&pool, 1).await;
+                let write = tokio::spawn(write);
+                until_waiting(&pool, 2).await;
+                holder.commit().await.unwrap();
+                (written, removed) = (write.await.unwrap(), remove.await.unwrap());
+                assert_eq!(written, StoreOutcome::NotRegistered);
+            }
+            assert_eq!(removed, Ok(Removal::Removed));
+            assert!(inbox_ids(&store).await.is_empty(), "{message_first}");
+        }
+    }
+
+    /// AC-009-1
+    #[sqlx::test]
+    async fn pages_reach_every_user_once(pool: PgPool) {
+        let store = Store::new(pool);
+        for (update_id, chat_id) in (1..).zip([30, 10, 50, 20, 40]) {
+            register(&store, update_id, chat_id).await;
+        }
+        let ids = async |after, limit| {
+            let page = store.list_users(after, limit).await.unwrap();
+            let ids: Vec<_> = page.users.iter().map(|user| user.chat_id).collect();
+            (ids, page.total_registered)
+        };
+        assert_eq!(ids(None, 2).await, (vec![10, 20], 5));
+        // Removing a user between two pages neither skips nor repeats another.
+        store.unregister_user(9, 20, false).await.unwrap();
+        assert_eq!(ids(Some(20), 2).await, (vec![30, 40], 4));
+        assert_eq!(ids(Some(40), 2).await, (vec![50], 4));
+        assert_eq!(ids(Some(50), 2).await, (vec![], 4));
+        assert_eq!(store.counts().await.unwrap().registered, 4);
+    }
+
+    /// AC-010-1
+    #[sqlx::test]
+    async fn the_inbox_tells_which_chats_are_allowlisted_now(pool: PgPool) {
+        let store = Store::new(pool);
+        register(&store, 1, 5).await;
+        stored(&store, &message_from(5, 11)).await;
+        stored(&store, &message_from(42, 12)).await;
+        for (allowlist, expected) in [
+            (vec![42], [false, true]),
+            (vec![5, 42], [true, true]),
+            (vec![], [false, false]),
+        ] {
+            let allowlist = BTreeSet::from_iter(allowlist);
+            let inbox = store.list_inbox(true, 10, &allowlist).await.unwrap();
+            let actual: Vec<_> = inbox.items.iter().map(|item| item.allowlisted).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    /// AC-010-2, INV-9: `entries` arrive in this order, then one more.
+    #[sqlx::test]
+    async fn eviction_protects_allowlisted_chats_and_quiet_users(pool: PgPool) {
+        let store = Store::new(pool.clone());
+        for (update_id, chat_id) in [(9001, 5), (9002, 6)] {
+            register(&store, update_id, chat_id).await;
+        }
+        let owner = |ids: std::ops::RangeInclusive<i64>| ids.map(|id| (42, id));
+        let from =
+            |chat_id: i64, ids: std::ops::RangeInclusive<i64>| ids.map(move |id| (chat_id, id));
+        type Case<'a> = (&'a str, Vec<(i64, i64)>, Option<i64>, (i64, i64), i64);
+        let cases: [Case; 5] = [
+            (
+                "an acknowledged entry goes first, even of an allowlisted chat",
+                from(5, 1..=50).chain(owner(51..=100)).collect(),
+                Some(70),
+                (5, 101),
+                70,
+            ),
+            (
+                "then the oldest entry of the chat that floods",
+                owner(1..=1)
+                    .chain(from(6, 2..=2))
+                    .chain(from(5, 3..=100))
+                    .collect(),
+                None,
+                (42, 101),
+                3,
+            ),
+            (
+                "between equal floods, the older entry",
+                owner(1..=20)
+                    .chain(from(6, 21..=60))
+                    .chain(from(5, 61..=100))
+                    .collect(),
+                None,
+                (42, 101),
+                21,
+            ),
+            (
+                "with only allowlisted chats, the oldest entry",
+                owner(1..=100).collect(),
+                None,
+                (42, 101),
+                1,
+            ),
+            (
+                "a public entry cannot replace an allowlisted one",
+                owner(1..=100).collect(),
+                None,
+                (5, 101),
+                101,
+            ),
+        ];
+        for (name, entries, acknowledged, (chat_id, last), evicted) in cases {
+            sqlx::query("TRUNCATE inbox, processed_updates")
+                .execute(&pool)
+                .await
+                .unwrap();
+            for (chat_id, id) in &entries {
+                stored(&store, &message_from(*chat_id, *id)).await;
+            }
+            if let Some(id) = acknowledged {
+                store.ack(id).await.unwrap();
+            }
+            assert_eq!(inbox_ids(&store).await.len(), 100, "{name}");
+            stored(&store, &message_from(chat_id, last)).await;
+            let expected: Vec<_> = (1..=101).filter(|id| *id != evicted).collect();
+            assert_eq!(inbox_ids(&store).await, expected, "{name}");
+        }
     }
 }

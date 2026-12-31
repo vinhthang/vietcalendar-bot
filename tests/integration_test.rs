@@ -940,11 +940,12 @@ async fn messages_are_listed_and_acknowledged(pool: PgPool) {
                 {
                     "update_id": 1, "chat_id": 42, "message_id": 1001, "sender_id": 7,
                     "sender_name": "Lan Anh", "text": "/unknown first",
-                    "sent_at": "2026-12-31T06:53:21Z", "acked": false
+                    "sent_at": "2026-12-31T06:53:21Z", "acked": false, "allowlisted": true
                 },
                 {
                     "update_id": 2, "chat_id": -100, "message_id": 1002, "message_thread_id": 6,
-                    "text": "second", "sent_at": "2026-12-31T06:53:22Z", "acked": false
+                    "text": "second", "sent_at": "2026-12-31T06:53:22Z", "acked": false,
+                    "allowlisted": true
                 }
             ],
             "total_buffered": 2

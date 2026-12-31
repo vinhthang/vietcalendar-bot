@@ -84,7 +84,13 @@ impl Service {
     }
 
     pub async fn status(&self) -> BotStatus {
-        let pending = self.0.store.pending().await.ok();
+        let pending = self
+            .0
+            .store
+            .counts()
+            .await
+            .ok()
+            .map(|counts| counts.pending);
         BotStatus {
             mode: self.mode(),
             telegram_configured: self.0.telegram_configured,
@@ -236,7 +242,10 @@ impl Service {
             )));
         }
         let include_acked = request.include_acked.unwrap_or(false);
-        self.0.store.list_inbox(include_acked, limit).await
+        self.0
+            .store
+            .list_inbox(include_acked, limit, &self.0.allowed_chat_ids)
+            .await
     }
 
     pub async fn ack_inbox(&self, request: AckInboxRequest) -> Result<AckResponse, AppError> {
@@ -357,7 +366,10 @@ impl Service {
             text,
             sent_at,
         };
-        self.0.store.store_message(&message).await?;
+        self.0
+            .store
+            .store_message(&message, &self.0.allowed_chat_ids)
+            .await?;
         Ok(())
     }
 }

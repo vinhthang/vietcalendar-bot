@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 clap = { version = "4.6", features = ["derive"] }
+redis = { version = "1.8.6", default-features = false, features = ["connection-manager", "tokio-comp"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
 rmcp = { version = "3.17.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,7 +26,7 @@ utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["io-util", "process"] }
+tokio = { version = "1", features = ["io-util", "process", "test-util"] }
 
 [profile.dev]
 debug = "line-tables-only"
