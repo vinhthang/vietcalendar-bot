@@ -1,4 +1,4 @@
-//! The five operations and the webhook, independent of how they are called.
+//! The six operations and the webhook, independent of how they are called.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -8,24 +8,39 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::{OnceCell, RwLock};
 
+use crate::cache::{Change, Registrations};
 use crate::config::ServeConfig;
 use crate::error::AppError;
 use crate::formatter;
 use crate::models::{
     AckInboxRequest, AckResponse, BotStatus, DeliveryStatusRequest, DeliveryStatusResponse,
-    InboxResponse, ListInboxRequest, Mode, SendMessageRequest, SendMessageResponse, SendStatus,
-    ToolCall, check_key,
+    InboxResponse, ListInboxRequest, ListUsersRequest, ListUsersResponse, Mode, SendMessageRequest,
+    SendMessageResponse, SendStatus, ToolCall, check_key,
 };
-use crate::store::{Claim, ClaimOutcome, DeliveryKey, NewMessage, Store};
-use crate::telegram::{OutgoingMessage, SendError, Telegram};
+use crate::store::{
+    Claim, ClaimOutcome, DeliveryKey, NewMessage, NewUser, Registration, Removal, Store,
+    StoreOutcome,
+};
+use crate::telegram::{BOT_COMMANDS, OutgoingMessage, SendError, Telegram};
 use crate::vietcalendar::{Calendar, Today};
 
-const DEFAULT_INBOX_LIMIT: i64 = 50;
-const MAX_INBOX_LIMIT: i64 = 100;
+const DEFAULT_PAGE: i64 = 50;
+const MAX_PAGE: i64 = 100;
 const DRY_RUN_MESSAGE_ID: i64 = -1;
 
-const GREETING: &str = "Xin chào! Gửi /today để xem ngày dương lịch và âm lịch hôm nay. \
-                        Các tin nhắn khác được lưu lại cho trợ lý.";
+const STATE_ALLOWLISTED: &str = "Trạng thái: luôn được bật theo cấu hình.";
+const STATE_REGISTERED: &str = "Trạng thái: đã đăng ký. Trợ lý AI đọc được tin nhắn của bạn và \
+                                có thể nhắn cho bạn.";
+const STATE_NOT_REGISTERED: &str = "Trạng thái: chưa đăng ký, nên tin nhắn của bạn không được \
+                                    lưu. Gửi /register để đăng ký.";
+const REGISTERED: &str = "Đã đăng ký. Từ giờ trợ lý AI đọc được tin nhắn bạn gửi ở đây và có thể \
+                          nhắn cho bạn. Gửi /unregister để dừng.";
+const REGISTERED_BEFORE: &str = "Bạn đã đăng ký từ trước.";
+const REMOVED: &str = "Đã hủy đăng ký và xóa các tin nhắn đang chờ.";
+const REMOVED_ALLOWLISTED: &str = "Đã hủy đăng ký. Cuộc trò chuyện này vẫn được bật theo cấu \
+                                   hình, nên tin nhắn vẫn được lưu.";
+const NOT_REGISTERED: &str = "Bạn chưa đăng ký.";
+const PRIVATE_ONLY: &str = "Lệnh này chỉ dùng được khi nhắn riêng với bot.";
 const CALENDAR_UNAVAILABLE: &str = "Không tra được lịch lúc này. Vui lòng thử lại sau.";
 
 #[derive(Clone)]
@@ -40,13 +55,15 @@ struct Inner {
     calendar: Calendar,
     vietcalendar_url: String,
     store: Store,
+    registrations: Registrations,
     username: OnceCell<String>,
-    /// Every send holds this for reading, so `finish_sends` can wait for all.
-    sends: Arc<RwLock<()>>,
+    /// Detached work holds this for reading, so `finish_work` can wait for all.
+    working: Arc<RwLock<()>>,
 }
 
 impl Service {
-    pub fn new(config: &ServeConfig, store: Store) -> Result<Self, reqwest::Error> {
+    /// Must be called inside a runtime.
+    pub fn new(config: &ServeConfig, store: Store) -> Result<Self, Box<dyn std::error::Error>> {
         let telegram = match (config.mode, &config.telegram_token) {
             (Mode::Live, Some(token)) => Some(Telegram::new(&config.telegram_api_url, token)?),
             (Mode::DryRun, _) | (Mode::Live, None) => None,
@@ -59,8 +76,9 @@ impl Service {
             calendar: Calendar::new(&config.vietcalendar_url)?,
             vietcalendar_url: config.vietcalendar_url.clone(),
             store,
+            registrations: Registrations::new(config.redis_url.as_ref())?,
             username: OnceCell::new(),
-            sends: Arc::default(),
+            working: Arc::default(),
         })))
     }
 
@@ -79,18 +97,20 @@ impl Service {
                 self.delivery_status(request).await.map(to_value)
             }
             ToolCall::ListInbox(request) => self.list_inbox(request).await.map(to_value),
+            ToolCall::ListUsers(request) => self.list_users(request).await.map(to_value),
             ToolCall::AckInbox(request) => self.ack_inbox(request).await.map(to_value),
         }
     }
 
     pub async fn status(&self) -> BotStatus {
-        let pending = self.0.store.pending().await.ok();
+        let counts = self.0.store.counts().await.ok();
         BotStatus {
             mode: self.mode(),
             telegram_configured: self.0.telegram_configured,
             allowed_chats_count: self.0.allowed_chat_ids.len(),
-            storage_ok: pending.is_some(),
-            inbox_pending: pending,
+            storage_ok: counts.is_some(),
+            inbox_pending: counts.map(|counts| counts.pending),
+            registered_users_count: counts.map(|counts| counts.registered),
             vietcalendar_url: self.0.vietcalendar_url.clone(),
         }
     }
@@ -99,30 +119,56 @@ impl Service {
         &self,
         request: SendMessageRequest,
     ) -> Result<SendMessageResponse, AppError> {
-        // Dropping this future when the caller disconnects must not drop the
-        // Telegram request, or its outcome would be lost.
         let service = self.clone();
-        let running = self.0.sends.clone().read_owned().await;
-        let sending = tokio::spawn(async move {
-            let _running = running;
-            service.send(request).await
-        });
-        sending.await.unwrap_or_else(|error| {
-            tracing::error!(%error, "send task ended early");
-            Err(AppError::DeliveryUnconfirmed)
-        })
+        self.detached(async move { service.send(request).await })
+            .await
+            .unwrap_or(Err(AppError::DeliveryUnconfirmed))
     }
 
-    /// Waits for sends whose callers have left. Call it once no request can
+    /// Runs `work` to its end even if the caller disconnects. Otherwise the
+    /// outcome of a request to Telegram or of a commit could be lost. Returns
+    /// `None` if `work` panicked.
+    async fn detached<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> Option<T> {
+        let working = self.0.working.clone().read_owned().await;
+        let running = tokio::spawn(async move {
+            let _working = working;
+            work.await
+        });
+        let finished = running.await;
+        finished
+            .inspect_err(|error| tracing::error!(%error, "a task ended early"))
+            .ok()
+    }
+
+    /// Waits for work whose callers have left. Call it once no request can
     /// arrive any more.
-    pub async fn finish_sends(&self) {
-        drop(self.0.sends.write().await);
+    pub async fn finish_work(&self) {
+        drop(self.0.working.write().await);
+    }
+
+    /// Shows the bot's commands in Telegram. Does nothing in `dry_run` mode.
+    pub async fn update_menu(&self) {
+        if let Some(telegram) = &self.0.telegram {
+            telegram.update_menu().await;
+        }
+    }
+
+    fn is_allowlisted(&self, chat_id: i64) -> bool {
+        self.0.allowed_chat_ids.contains(&chat_id)
+    }
+
+    async fn is_registered(&self, chat_id: i64) -> Result<bool, AppError> {
+        let read = self.0.store.is_registered(chat_id);
+        self.0.registrations.lookup(chat_id, read).await
     }
 
     async fn send(&self, request: SendMessageRequest) -> Result<SendMessageResponse, AppError> {
         let chat_id = self.chat_or_default(request.chat_id)?;
         let text = formatter::render(&request)?;
-        if !self.0.allowed_chat_ids.contains(&chat_id) {
+        if !self.is_allowlisted(chat_id) && !self.is_registered(chat_id).await? {
             return Err(AppError::ChatNotAllowed(chat_id));
         }
         let claim = match &request.idempotency_key {
@@ -229,14 +275,20 @@ impl Service {
     }
 
     pub async fn list_inbox(&self, request: ListInboxRequest) -> Result<InboxResponse, AppError> {
-        let limit = request.limit.unwrap_or(DEFAULT_INBOX_LIMIT);
-        if !(1..=MAX_INBOX_LIMIT).contains(&limit) {
-            return Err(AppError::InvalidRequest(format!(
-                "limit must be between 1 and {MAX_INBOX_LIMIT}"
-            )));
-        }
+        let limit = page_size(request.limit)?;
         let include_acked = request.include_acked.unwrap_or(false);
-        self.0.store.list_inbox(include_acked, limit).await
+        self.0
+            .store
+            .list_inbox(include_acked, limit, &self.0.allowed_chat_ids)
+            .await
+    }
+
+    pub async fn list_users(
+        &self,
+        request: ListUsersRequest,
+    ) -> Result<ListUsersResponse, AppError> {
+        let limit = page_size(request.limit)?;
+        self.0.store.list_users(request.after_chat_id, limit).await
     }
 
     pub async fn ack_inbox(&self, request: AckInboxRequest) -> Result<AckResponse, AppError> {
@@ -305,7 +357,10 @@ impl Service {
         else {
             return Ok(());
         };
-        if !self.0.allowed_chat_ids.contains(&chat.id) {
+        let private = chat.kind.as_deref() == Some("private");
+        let allowlisted = self.is_allowlisted(chat.id);
+        // Before anything else, so that strangers' groups cause no work.
+        if !private && !allowlisted {
             return Ok(());
         }
         // Telegram also sets a thread ID on replies outside forums, and posting
@@ -318,29 +373,23 @@ impl Service {
             _ => None,
         };
         if let Some(command) = command {
-            if !self.0.store.record_update(update_id).await? {
-                return Ok(());
-            }
-            let request = match command {
-                Command::Start => plain(GREETING),
-                Command::Today => match self.0.calendar.today().await {
-                    Ok(today) => describe(&today),
-                    Err(error) => {
-                        tracing::warn!(error, "calendar lookup failed");
-                        plain(CALENDAR_UNAVAILABLE)
-                    }
-                },
-            };
-            let request = SendMessageRequest {
-                chat_id: Some(chat.id),
+            let service = self.clone();
+            let origin = Origin {
+                update_id,
+                chat_id: chat.id,
+                private,
                 message_thread_id,
-                ..request
+                sender: from,
             };
-            // `send` logs failures, and a retry could not reach this point again.
-            let _ = self.send(request).await;
-            return Ok(());
+            return self
+                .detached(async move { service.answer(command, origin).await })
+                .await
+                .unwrap_or(Err(AppError::StorageUnavailable));
         }
 
+        if !allowlisted && !self.is_registered(chat.id).await? {
+            return Ok(());
+        }
         let Ok(sent_at) = OffsetDateTime::from_unix_timestamp(date) else {
             return Ok(());
         };
@@ -350,16 +399,163 @@ impl Service {
             message_id,
             message_thread_id,
             sender_id: from.as_ref().map(|sender| sender.id),
-            sender_name: from.map(|sender| match sender.last_name {
-                Some(last_name) => format!("{} {last_name}", sender.first_name),
-                None => sender.first_name,
-            }),
+            sender_name: from.as_ref().map(Sender::full_name),
             text,
             sent_at,
         };
-        self.0.store.store_message(&message).await?;
+        let stored = self
+            .0
+            .store
+            .store_message(&message, &self.0.allowed_chat_ids)
+            .await?;
+        if stored == StoreOutcome::NotRegistered {
+            self.correct_registration(chat.id).await;
+        }
         Ok(())
     }
+
+    /// Replaces a remembered answer that PostgreSQL contradicted. Reads again,
+    /// because the chat may have registered in the meantime.
+    async fn correct_registration(&self, chat_id: i64) {
+        let read = self.0.store.is_registered(chat_id);
+        let effect = |registered: &bool| match registered {
+            true => Change::Registered,
+            false => Change::NotRegistered,
+        };
+        // `store` logs failures, and the message itself needs no retry.
+        let _ = self.0.registrations.change(chat_id, read, effect).await;
+    }
+
+    /// Carries out one command and replies to it. An error means that Telegram
+    /// should deliver the update again.
+    async fn answer(&self, command: Command, origin: Origin) -> Result<(), AppError> {
+        let Origin {
+            update_id, chat_id, ..
+        } = origin;
+        let store = &self.0.store;
+        let reply = match command {
+            Command::Start | Command::Help => {
+                // Read before recording: after a failure in between, the
+                // redelivered update would count as answered.
+                let state = if self.is_allowlisted(chat_id) {
+                    STATE_ALLOWLISTED
+                } else if self.is_registered(chat_id).await? {
+                    STATE_REGISTERED
+                } else {
+                    STATE_NOT_REGISTERED
+                };
+                if !store.record_update(update_id).await? {
+                    return Ok(());
+                }
+                plain(&directory(state))
+            }
+            Command::Today => {
+                if !store.record_update(update_id).await? {
+                    return Ok(());
+                }
+                match self.0.calendar.today().await {
+                    Ok(today) => describe(&today),
+                    Err(error) => {
+                        tracing::warn!(error, "calendar lookup failed");
+                        plain(CALENDAR_UNAVAILABLE)
+                    }
+                }
+            }
+            Command::Register | Command::Unregister if !origin.private => {
+                if !store.record_update(update_id).await? {
+                    return Ok(());
+                }
+                plain(PRIVATE_ONLY)
+            }
+            Command::Register => match self.register(&origin).await? {
+                Registration::New => plain(REGISTERED),
+                Registration::Updated => plain(REGISTERED_BEFORE),
+                Registration::Duplicate => return Ok(()),
+            },
+            Command::Unregister => match self.unregister(&origin).await? {
+                Removal::Removed if self.is_allowlisted(chat_id) => plain(REMOVED_ALLOWLISTED),
+                Removal::Removed => plain(REMOVED),
+                Removal::NotRegistered => plain(NOT_REGISTERED),
+                Removal::Duplicate => return Ok(()),
+            },
+        };
+        self.reply(&origin, &reply).await;
+        Ok(())
+    }
+
+    async fn register(&self, origin: &Origin) -> Result<Registration, AppError> {
+        let user = NewUser {
+            chat_id: origin.chat_id,
+            username: origin.sender.as_ref().and_then(|s| s.username.clone()),
+            display_name: origin.sender.as_ref().map(Sender::full_name),
+        };
+        let work = self.0.store.register_user(origin.update_id, &user);
+        let effect = |outcome: &Registration| match outcome {
+            Registration::New | Registration::Updated => Change::Registered,
+            Registration::Duplicate => Change::Nothing,
+        };
+        self.0
+            .registrations
+            .change(origin.chat_id, work, effect)
+            .await
+    }
+
+    async fn unregister(&self, origin: &Origin) -> Result<Removal, AppError> {
+        let chat_id = origin.chat_id;
+        let keep_inbox = self.is_allowlisted(chat_id);
+        let store = &self.0.store;
+        let work = store.unregister_user(origin.update_id, chat_id, keep_inbox);
+        let effect = |outcome: &Removal| match outcome {
+            Removal::Removed => Change::Removed,
+            Removal::NotRegistered => Change::NotRegistered,
+            Removal::Duplicate => Change::Nothing,
+        };
+        self.0.registrations.change(chat_id, work, effect).await
+    }
+
+    /// Answers the chat that sent a command, registered or not. A failure is
+    /// only logged, since a redelivered update could not reach this point.
+    async fn reply(&self, origin: &Origin, reply: &SendMessageRequest) {
+        let Some(telegram) = &self.0.telegram else {
+            return;
+        };
+        let chat_id = origin.chat_id;
+        let text = match formatter::render(reply) {
+            Ok(text) => text,
+            Err(error) => {
+                tracing::error!(chat_id, ?error, "cannot render a reply");
+                return;
+            }
+        };
+        let message = OutgoingMessage {
+            chat_id,
+            text,
+            reply_to_message_id: None,
+            message_thread_id: origin.message_thread_id,
+        };
+        if let Err(error) = telegram.send_message(&message).await {
+            tracing::warn!(chat_id, %error, "Telegram did not accept a reply");
+        }
+    }
+}
+
+fn page_size(limit: Option<i64>) -> Result<i64, AppError> {
+    let limit = limit.unwrap_or(DEFAULT_PAGE);
+    if (1..=MAX_PAGE).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(AppError::InvalidRequest(format!(
+            "limit must be between 1 and {MAX_PAGE}"
+        )))
+    }
+}
+
+fn directory(state: &str) -> String {
+    let commands = BOT_COMMANDS.map(|(command, description)| format!("/{command} - {description}"));
+    format!(
+        "Xin chào! Bot có các lệnh sau:\n{}\n\n{state}",
+        commands.join("\n")
+    )
 }
 
 /// These types contain only strings, numbers, and options, which cannot fail
@@ -390,9 +586,22 @@ fn describe(today: &Today) -> SendMessageRequest {
     }
 }
 
+/// Where a command came from.
+struct Origin {
+    update_id: i64,
+    chat_id: i64,
+    private: bool,
+    message_thread_id: Option<i64>,
+    sender: Option<Sender>,
+}
+
+#[derive(Clone, Copy)]
 enum Command {
     Start,
+    Help,
     Today,
+    Register,
+    Unregister,
 }
 
 impl Command {
@@ -404,13 +613,15 @@ impl Command {
             Some((command, bot)) => (command, Some(bot)),
             None => (word, None),
         };
-        if command.eq_ignore_ascii_case("start") {
-            Some((Self::Start, bot))
-        } else if command.eq_ignore_ascii_case("today") {
-            Some((Self::Today, bot))
-        } else {
-            None
-        }
+        let command = match command.to_ascii_lowercase().as_str() {
+            "start" => Self::Start,
+            "help" => Self::Help,
+            "today" => Self::Today,
+            "register" => Self::Register,
+            "unregister" | "remove" => Self::Unregister,
+            _ => return None,
+        };
+        Some((command, bot))
     }
 }
 
@@ -435,6 +646,8 @@ struct Message {
 #[derive(Deserialize)]
 struct Chat {
     id: i64,
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -442,4 +655,14 @@ struct Sender {
     id: i64,
     first_name: String,
     last_name: Option<String>,
+    username: Option<String>,
+}
+
+impl Sender {
+    fn full_name(&self) -> String {
+        match &self.last_name {
+            Some(last_name) => format!("{} {last_name}", self.first_name),
+            None => self.first_name.clone(),
+        }
+    }
 }

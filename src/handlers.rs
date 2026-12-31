@@ -27,7 +27,8 @@ use crate::error::{AppError, ErrorBody};
 use crate::mcp::BotServer;
 use crate::models::{
     AckInboxRequest, AckResponse, BotStatus, DeliveryStatusRequest, DeliveryStatusResponse,
-    InboxResponse, ListInboxRequest, SendMessageRequest, SendMessageResponse, decode,
+    InboxResponse, ListInboxRequest, ListUsersRequest, ListUsersResponse, SendMessageRequest,
+    SendMessageResponse, decode,
 };
 use crate::service::Service;
 
@@ -53,6 +54,7 @@ pub fn router(config: &ServeConfig, service: Service) -> Router {
         .route("/api/v1/deliveries/{key}", get(delivery_status))
         .route("/api/v1/inbox", get(list_inbox))
         .route("/api/v1/inbox/{update_id}/ack", post(ack_inbox))
+        .route("/api/v1/users", get(list_users))
         .merge(
             Router::new()
                 .route_service("/mcp", mcp)
@@ -209,7 +211,7 @@ async fn webhook(
     Ok(StatusCode::OK)
 }
 
-/// Report mode, storage health, and waiting inbox messages.
+/// Report mode, storage health, waiting inbox messages, and registered users.
 #[utoipa::path(
     get, path = "/api/v1/status", security(("bearer" = [])),
     responses((status = 200, body = BotStatus), (status = 401, body = ErrorBody))
@@ -218,7 +220,7 @@ async fn status(State(state): State<AppState>) -> axum::Json<BotStatus> {
     axum::Json(state.service.status().await)
 }
 
-/// Post a message to an allowlisted chat, at most once per idempotency key.
+/// Post a message to an allowlisted or registered chat, at most once per idempotency key.
 #[utoipa::path(
     post, path = "/api/v1/messages", security(("bearer" = [])),
     request_body = SendMessageRequest,
@@ -271,7 +273,7 @@ async fn delivery_status(
     state.service.delivery_status(request).await.map(axum::Json)
 }
 
-/// List messages sent to the bot, oldest first.
+/// List messages sent to the bot, oldest first. Text with `allowlisted: false` comes from the public.
 #[utoipa::path(
     get, path = "/api/v1/inbox", security(("bearer" = [])),
     params(ListInboxRequest),
@@ -287,6 +289,24 @@ async fn list_inbox(
     query: QueryResult<ListInboxRequest>,
 ) -> Result<axum::Json<InboxResponse>, AppError> {
     state.service.list_inbox(query?.0).await.map(axum::Json)
+}
+
+/// List users who registered with the bot, ordered by `chat_id`.
+#[utoipa::path(
+    get, path = "/api/v1/users", security(("bearer" = [])),
+    params(ListUsersRequest),
+    responses(
+        (status = 200, body = ListUsersResponse),
+        (status = 400, body = ErrorBody, description = "invalid_request"),
+        (status = 401, body = ErrorBody, description = "unauthorized"),
+        (status = 503, body = ErrorBody, description = "storage_unavailable"),
+    )
+)]
+async fn list_users(
+    State(state): State<AppState>,
+    query: QueryResult<ListUsersRequest>,
+) -> Result<axum::Json<ListUsersResponse>, AppError> {
+    state.service.list_users(query?.0).await.map(axum::Json)
 }
 
 /// Mark an inbox message as handled.
@@ -313,7 +333,7 @@ async fn ack_inbox(
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(status, send_message, delivery_status, list_inbox, ack_inbox),
+    paths(status, send_message, delivery_status, list_inbox, ack_inbox, list_users),
     modifiers(&BearerAuth)
 )]
 struct ApiDoc;

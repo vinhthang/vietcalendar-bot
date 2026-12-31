@@ -3,9 +3,10 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-const ALLOWED: [&str; 15] = [
+const ALLOWED: [&str; 16] = [
     "axum",
     "clap",
+    "redis",
     "reqwest",
     "rmcp",
     "serde",

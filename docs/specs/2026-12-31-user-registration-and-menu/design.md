@@ -65,10 +65,11 @@ ORDER BY waiting,                          -- acknowledged first
 | Redis: `vietcalendar-bot:registered:<chat_id>`, `1` or `0` | `1` for a registered chat, `0` after `/unregister` | 240 s (`EX`), so that with 30 s in memory an answer is never used for more than 5 minutes | One entry for each chat that is or was registered |
 
 - **Lookup:** Memory, Redis, then PostgreSQL. An answer found lower down is added to memory only if there is no unexpired entry. If it came from PostgreSQL, was added to memory, and says "registered", it is also added to Redis with `SET ... NX EX 240`.
-- **Change:** After `register_user` or `unregister_user` commits, overwrite memory and then Redis (`SET ... EX 240`), before replying. The entries are overwritten rather than deleted, so a lookup that read PostgreSQL before the change cannot put the old answer back.
+- **Change:** After `register_user` or `unregister_user` commits, overwrite memory and then Redis (`SET ... EX 240`), before replying. The entries are overwritten rather than deleted, so a lookup that read PostgreSQL before the change cannot put the old answer back. Changes of one chat, from the database call to the Redis command, take turns, so overlapping ones are remembered in the order in which they were committed.
 - **Failed change:** If that Redis command fails or times out, skip Redis for reading and writing for 250 seconds. Every entry from before the change has expired by then.
 - **Unknown outcome:** If the commit answer is lost, mark the chat as unsure in memory for 30 seconds and skip Redis as after a failed change. An unsure chat is looked up in PostgreSQL each time, and nothing is added for it.
-- **Correction:** If `store_message` returns `NotRegistered` for a chat that the cache called registered, overwrite the cache with that answer.
+- **Correction:** If `store_message` returns `NotRegistered` for a chat that the cache called registered, read PostgreSQL again and remember that answer as a change, because the chat may have registered in the meantime.
+- **Strangers:** The answer "not registered" from `/unregister` or a correction replaces existing entries only (`SET ... XX` in Redis, and no new entry in a full memory). A chat that never registered therefore gets no Redis entry.
 - **Limits:** 100 ms for each Redis command. The connection is opened in the background and reopened by itself, so `serve` starts and runs without Redis.
 - **Client:** `redis` 1.8.6 with only the features `tokio-comp` and `connection-manager`. `REDIS_URL` can hold a password, so it is handled as a `Secret` like `DATABASE_URL`.
 
@@ -84,6 +85,8 @@ ORDER BY waiting,                          -- acknowledged first
    - `/register`, `/unregister`, `/remove` in a private chat: call the store method, update the cache, then reply. For `Duplicate`, do nothing.
    - The same commands elsewhere: record `update_id`, then reply that they work only in private chats.
 4. Handle any other text: for an allowlisted chat, or one that the lookup calls registered, call `store_message`. Otherwise return `200`.
+
+A command runs in its own task, which continues if Telegram closes the connection. Otherwise a disconnect between the commit and the cache update would leave the old answer in use (`INV-8`), and the reply would be lost. Shutdown waits for these tasks as it does for sends.
 
 Replies to commands use a separate `reply` function, which renders and sends without the check that `send_message` makes. It is private to `service.rs` and only answers the chat that sent the command.
 
@@ -135,7 +138,7 @@ Proposed wording. Tests check the commands and the state, not the full sentences
 ### Migration commands
 
 - `migrate status` prints a JSON array of `{ version, description, applied, installed_on? }`, joining the embedded migrations with `_sqlx_migrations`. A version that only the database knows is listed with `"known": false`.
-- `migrate undo <version>` first checks that the version is an embedded one and that every applied migration above it has an undo script. It then calls `Migrator::undo`, which verifies the recorded versions, takes the database lock, and runs each script and the deletion of its record in one transaction.
+- `migrate undo <version>` first checks that the version is an embedded one and that every applied migration above it has an undo script. While it holds the lock that `Migrator::run` also takes, it compares every recorded checksum with the embedded one, because `Migrator::undo` does not. `Migrator::undo` then runs each script and the deletion of its record in one transaction.
 - Both need only `DATABASE_URL`. They use the limits of `serve`: 10 seconds to connect and 30 seconds to run.
 
 ### Invariants and transitions
@@ -169,7 +172,7 @@ These add to `INV-1..INV-5` of the baseline package. `INV-6` replaces the second
 - **A send during `/unregister`:** A `send_message` that was authorized before the removal can still arrive after the confirmation.
 - **Order of messages:** Telegram can deliver updates in parallel. Text sent before the reply to `/register` may be dropped, because the chat is not registered yet.
 - **Database outage:** Text from a chat with a cached "not registered" answer gets `200`. Everything else that needs PostgreSQL returns `503`, so Telegram redelivers it.
-- **Rolling back a release:** The previous image does not start while migration `0002` is recorded. In this order: save `bot_users` with `pg_dump` if the registrations matter, run `migrate undo 1` with the new image, then deploy the previous digest. If the new pod restarts in between, it applies `0002` again; repeat the undo. If the new image cannot stay up, run the command in a one-off pod. Requests that need `bot_users` return `503` until the previous image runs, and Telegram redelivers those updates.
+- **Rolling back a release:** The previous image does not start while migration `0002` is recorded. In this order: save `bot_users` with `pg_dump` if the registrations matter, run `migrate undo 1` with the new image, then deploy the previous digest. If the new pod restarts in between, it applies `0002` again; repeat the undo. If the new image cannot stay up, run the command in a one-off pod. Requests that need `bot_users` return `503` until the previous image runs, and Telegram redelivers those updates. The inbox keeps the messages of registered users, and the previous image does not mark them as public, so delete them before an agent reads the inbox.
 - **Privacy:** `/unregister` deletes the names and the inbox entries. `deliveries` keeps the chat ID, the key, and the message ID, but no text.
 
 ## Dependencies and unresolved design work

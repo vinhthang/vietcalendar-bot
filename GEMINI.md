@@ -24,7 +24,7 @@ Before modifying HTTP routes, MCP tool schemas, webhook contracts, or state pers
 2. **Pre-BotFather `DryRun` Bootstrap:**
    - The service must start and pass all local MCP/REST checks when `TELEGRAM_BOT_TOKEN` is unset (defaulting to `DryRun` mode unless `DRY_RUN=false` is explicitly enforced).
    - Never require live Telegram credentials in unit or integration tests; inject a local mock HTTP server.
-   - Storage tests need a disposable local PostgreSQL 18. Never point `DATABASE_URL` at the cluster database when running tests, because `#[sqlx::test]` creates and drops databases.
+   - Tests need a disposable PostgreSQL 18 and Redis 7.4. Never point `DATABASE_URL` or `REDIS_URL` at the cluster when running tests, because `#[sqlx::test]` creates and drops databases and the cache tests write keys.
 
 3. **Axum HTTP Error Discipline:**
    - Never return `Result<Json<T>, String>` from Axum handlers.
@@ -32,8 +32,11 @@ Before modifying HTTP routes, MCP tool schemas, webhook contracts, or state pers
 
 4. **Timezone & Safety Boundaries:**
    - Anchor default calendar day lookups (`/today`) to Vietnam Indochina Time (`UTC+7`).
-   - Enforce `TELEGRAM_ALLOWED_CHAT_IDS` on all outbound sends and inbound inbox writes, constant-time Bearer token comparison on HTTP `/mcp` and `/api/v1/*`, and `X-Telegram-Bot-Api-Secret-Token` verification on `POST /telegram/webhook`.
+   - Accept `send_message` and inbox writes only for chats that are in `TELEGRAM_ALLOWED_CHAT_IDS` or registered with `/register` (`INV-6`). Check a registration again in the transaction that stores a message (`INV-7`); a cached answer alone is never enough for the inbox. Enforce constant-time Bearer token comparison on HTTP `/mcp` and `/api/v1/*`, and `X-Telegram-Bot-Api-Secret-Token` verification on `POST /telegram/webhook`.
 
-5. **Simple Rust (`@matklad` Minimalism):**
+5. **Database Migrations:**
+   - Change the schema only through a new `migrations/<version>_<name>.up.sql` with a `.down.sql`. Never edit a released migration; add its checksum to `released_migrations_are_unchanged` in `src/store.rs`.
+
+6. **Simple Rust (`@matklad` Minimalism):**
    - Prefer concrete `struct`s and closed `enum`s with exhaustive `match` over `Arc<dyn Trait>` indirection.
    - Enable only minimal required `Cargo.toml` features and forbid `.unwrap()` / `.expect()` in request paths.

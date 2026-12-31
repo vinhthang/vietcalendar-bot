@@ -1,6 +1,6 @@
 # Deploy to the arm10 cluster
 
-`vietcalendar-bot` runs as one pod on the `arm64` node, next to PostgreSQL. All state is in PostgreSQL, so the pod needs no volume.
+`vietcalendar-bot` runs as one pod on the `arm64` node, next to PostgreSQL. All state is in PostgreSQL, so the pod needs no volume. Redis is optional and holds only cached registrations.
 
 ## 1. Choose an image
 
@@ -30,7 +30,7 @@ CREATE ROLE vietcalendar_bot LOGIN;
 CREATE DATABASE vietcalendar_bot OWNER vietcalendar_bot;
 ```
 
-Generate the password with `openssl rand -hex 32`, since other characters may need percent-encoding in the URL. The service creates and upgrades its own tables at startup.
+Generate the password with `openssl rand -hex 32`, since other characters may need percent-encoding in the URL. The service creates and upgrades its own tables at startup, as described in [Database changes](#database-changes).
 
 ## 3. Create the Secret
 
@@ -42,8 +42,9 @@ The pod reads every credential from one Secret, `vietcalendar-bot-secrets` in na
 | `MCP_AUTH_TOKEN` | Yes | `openssl rand -hex 32`. Agents send it as the Bearer token. |
 | `TELEGRAM_WEBHOOK_SECRET` | For the webhook | `openssl rand -hex 32` |
 | `TELEGRAM_BOT_TOKEN` | No | From [@BotFather](botfather_setup.md). Leave the key out to run in `dry_run` mode. |
-| `TELEGRAM_ALLOWED_CHAT_IDS` | No | Comma-separated chat IDs. |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | No | Comma-separated chat IDs that need no `/register`. |
 | `TELEGRAM_CHAT_ID` | No | The default chat. |
+| `REDIS_URL` | No | `redis://redis-master.data.svc.cluster.local:6379`. With one replica it only saves lookups after a restart. Every pod in the cluster can write to this Redis, so another one could make a chat a valid target of `send_message` for up to 5 minutes, but not put messages into the inbox. |
 
 Put them in a file outside any repository, one `KEY=value` per line without quotes, then:
 
@@ -88,6 +89,41 @@ kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot 
 ```
 
 After changing `TELEGRAM_WEBHOOK_SECRET`, restart the pod and run `webhook set` again. Until then every update gets `401`, and Telegram retries it.
+
+## Database changes
+
+Each change is a new pair of files in `migrations/`: `<version>_<name>.up.sql` and `<version>_<name>.down.sql`. Never edit a released one, not even a comment, because the service refuses a database whose recorded checksums differ. `tests` in `src/store.rs` pin the checksums, and check that every undo script restores the schema before it.
+
+`serve` applies pending migrations at startup. To see them:
+
+```bash
+kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot migrate status
+```
+
+### Roll back a release that added a migration
+
+The previous image does not start while the database has a migration that it does not know. For the release that added migration `2` (registered users):
+
+1. If the registrations matter, save them, because the undo deletes them:
+
+   ```bash
+   kubectl -n data exec deploy/postgres-primary -- pg_dump -U <superuser> --data-only -t bot_users vietcalendar_bot > bot_users.sql
+   ```
+
+2. Undo the migration with the **new** image, which has the script:
+
+   ```bash
+   kubectl -n apps exec deploy/vietcalendar-bot -- /usr/local/bin/vietcalendar-bot migrate undo 1
+   ```
+
+3. Deploy the previous digest at once. Until it runs, requests that need registrations return `503`, and Telegram redelivers those updates.
+4. Messages that registered users sent stay in the inbox, and the previous image does not mark them as public. Before an agent reads the inbox again, delete them:
+
+   ```sql
+   DELETE FROM inbox WHERE chat_id NOT IN (<TELEGRAM_ALLOWED_CHAT_IDS>);
+   ```
+
+If the new pod restarts between steps 2 and 3, it applies the migration again, so repeat step 2. If the new image does not stay up, run step 2 in a one-off pod with the new image and the same Secret.
 
 ## Connect an agent
 

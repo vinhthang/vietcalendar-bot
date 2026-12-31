@@ -59,7 +59,9 @@ impl AppError {
             }
             Self::ChatNotAllowed(chat_id) => (
                 "chat_not_allowed",
-                format!("chat {chat_id} is not in TELEGRAM_ALLOWED_CHAT_IDS"),
+                format!(
+                    "chat {chat_id} is not in TELEGRAM_ALLOWED_CHAT_IDS and has not used /register"
+                ),
             ),
             Self::NotFound(message) => ("not_found", message.clone()),
             Self::DeliveryInProgress => (

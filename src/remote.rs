@@ -53,6 +53,7 @@ impl Remote {
                 }
             }
             ToolCall::ListInbox(filter) => self.request(Method::GET, &["inbox"])?.query(filter),
+            ToolCall::ListUsers(page) => self.request(Method::GET, &["users"])?.query(page),
             ToolCall::AckInbox(ack) => {
                 let update_id = ack.update_id.to_string();
                 self.request(Method::POST, &["inbox", &update_id, "ack"])?
