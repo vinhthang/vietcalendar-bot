@@ -45,7 +45,7 @@ This repository is greenfield. Facts below were inspected on 2026-12-31.
 - Re-implementing solar-to-lunar conversion (owned by `vietcalendar`).
 - Requiring a live `@BotFather` token or outbound internet access to run tests or `dry_run` previews. Tests do need a disposable local PostgreSQL 18.
 - The deprecated MCP HTTP+SSE transport (`GET /mcp/sse`, `POST /mcp/message`).
-- Creating the database, role, or Secret, loading the public route, and enabling the service in the `fleet` Helm release. The owner does these using `docs/deployment.md`.
+- Creating the database, role, or Secret, loading the public route, and enabling the service in the `fleet` Helm release. These follow `docs/deployment.md` and are not part of the code.
 
 ## Requirements
 
@@ -124,3 +124,4 @@ Owner-deferred question: the AI agent vendor — see [REQ-005](#req-005-vendor-s
 - 2026-12-31: `Planning -> In-Progress`. The owner replied "approved" to "accept the spec, with code and tests on `oracle10` and the image on `arm10`". This covers `REQ-001..REQ-004`, `AC-005-1`, and `REQ-006` (Tasks 1, 2, 3, 4, 6, and 7). It does not cover `AC-005-2` (Task 5), commits, pushes, publishing, or deployment.
 - 2026-12-31: Scope extended without changing any `REQ` or `AC` text. After a [code review](../../code-review.md), the owner asked to "fix the issues in the review file, then push to a new github repository, update the github build ci, so that I could deploy to the arm10 k8s". This authorizes Tasks 8 and 9, commits, the push, and publishing the image from GitHub Actions, so publishing is no longer a non-goal. Deployment stays with the owner. Status remains `In-Progress`.
 - 2026-12-31: Scope extended without changing any `REQ` or `AC` text. The owner asked that "the deployment need to be a helm chart from my oci project" and authorized committing and pushing that repository. The chart entry ships disabled; creating the database and Secret and enabling the service stay with the owner. Status remains `In-Progress`.
+- 2026-12-31: The owner replied "go ahead" to creating the database and Secret, loading the public route, enabling the chart entry, and setting the webhook. The service was deployed the same day. Status remains `In-Progress` because `AC-005-2` is still deferred.

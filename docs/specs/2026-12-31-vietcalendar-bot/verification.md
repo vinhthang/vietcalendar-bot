@@ -210,8 +210,10 @@ Automated checks use a mock Telegram server that counts requests, a mock VietCal
   total_buffered=1, processed update 5 present, one applied migration
   nodeSelector: kubernetes.io/arch: arm64, kubernetes.io/hostname: arm10
   ```
-- Result: AC-006-1 `PASS`. The service is not enabled in the cluster yet.
+- Result: AC-006-1 `PASS`. The service was not enabled in the cluster at that point.
 
 ## Real-world observations
 
-No real-world confirmation has been recorded.
+- 2026-12-31: Deployed to the arm10 cluster (`oci` commit `d2abc64`) and used through `https://bot.vinhthang.dev`. `/api/v1/status` reported `live` mode and `storage_ok: true`. Telegram accepted a keyed message, and repeating it returned `already_delivered`. After `webhook set`, Telegram delivered its three pending updates. REST and `/mcp` answered `401` without the token, and so did the webhook with a wrong secret.
+
+The owner has not confirmed these observations yet.
